@@ -4,9 +4,9 @@
 
 A 36-second (`1080p60`, `120 BPM`) product launch film for **Step Code Desktop**, built from **100% live-recorded footage** of the unmodified desktop app and assembled entirely in Python (`Pillow` + `NumPy` + `FFmpeg`) with procedural beat-synced music, visual-diff tactile foley, and an automated 12-gate multimodal video judge loop.
 
-![Step Code Desktop Launch Film v12 Contact Sheet](media/StepCode_Launch_Film_v12_ContactSheet.png)
+[![Step Code Desktop Launch Film v12 Contact Sheet (Click to Watch on Google Drive)](media/StepCode_Launch_Film_v12_ContactSheet.png)](https://drive.google.com/file/d/1cSxffUlXffpNeYibvyJchsFQvGj4KaLz/view?usp=drivesdk)
 
-- **Watch / Download Final Video:** [`media/StepCode_Desktop_Launch_Film_v12.mp4`](media/StepCode_Desktop_Launch_Film_v12.mp4) (`36.00s`, `1920×1080`, `60 fps`, `H.264 + AAC`, `5.37 MB`)
+- **Watch / Preview Final Video (Google Drive):** [StepCode_Desktop_Launch_Film_v12.mp4](https://drive.google.com/file/d/1cSxffUlXffpNeYibvyJchsFQvGj4KaLz/view?usp=drivesdk) (`36.00s`, `1920×1080`, `60 fps`, `H.264 + AAC`, `5.37 MB`)
 - **Live 1-Click Site Built in the Video:** [`warm-meadow-68d6.page.stepcloud.ai`](https://warm-meadow-68d6.page.stepcloud.ai/)
 
 ## 1. The Visual & Editorial Style System
@@ -81,7 +81,7 @@ Every iteration (`v4` → `v12`) was audited against a 12-gate rubric (`judge_pr
 
 ```bash
 # Requires Chrome Canary / Chromium running with --remote-debugging-port=9222 signed into Google AI Studio
-node aistudio_judge.mjs media/StepCode_Desktop_Launch_Film_v12.mp4 judge_prompt_v12.txt judge_v12_result.json
+node aistudio_judge.mjs StepCode_Desktop_Launch_Film_v12_drive.mp4 judge_prompt_v12.txt judge_v12_result.json
 ```
 
 ## 4. 12-Gate Launch Film Benchmark (`v12` Scorecard)
@@ -113,6 +113,5 @@ Audited on `StepCode_Desktop_Launch_Film_v12.mp4` (`10/12 PASS`):
 ├── judge_prompt_v12.txt                         # 12-gate launch film benchmark prompt
 ├── requirements.txt                             # Python dependencies
 └── media/
-    ├── StepCode_Desktop_Launch_Film_v12.mp4     # Final 36s 1080p60 showcase video
-    └── StepCode_Launch_Film_v12_ContactSheet.png
+    └── StepCode_Launch_Film_v12_ContactSheet.png  # 12-frame visual QA contact sheet preview
 ```
