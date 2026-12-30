@@ -1,0 +1,25 @@
+You are an independent, ruthless Product Launch Film Judge auditing `StepCode_Desktop_Launch_Film_v12.mp4` (36.00s, 1080p60, 120 BPM) using Agentic video understanding.
+
+CRITICAL CONTEXT FROM THE CREATOR:
+- This film showcases **Step Code Desktop (the desktop agent harness)** — NOT the LLM model (`step-5` / `1M context` belongs to the model, not the desktop harness!).
+- **Zero "Four Eyes" Split Attention:** Feature titles must NEVER appear simultaneously over live desktop UI. Brief 100% opaque full-frame porcelain kinetic wipes (0.250s each at 06.50s, 12.50s, 18.50s, 24.00s) with spring settle + horizontal blue accent rule draw-in snap cleanly away BEFORE each live desktop scene begins.
+- **Tight Framing & Safe Macro Typing Zoom:** Desktop window fills ~95% of frame, with mathematically exact sidebar-divider-aligned macro typing zooms (`1.245x`) keeping the full composer box (`Step 5 Max` + send arrow + all typed text) inside frame without sidebar slivers or clipping.
+- **Real End-to-End Capabilities:** Unmodified Windows 11 Step Code Desktop footage, including a real speed-ramped `1-Click Sites` build -> live published site preview (`warm-meadow-68d6.page.stepcloud.ai`), and a real `Scheduled Tasks` (`GitHub PR Summary`) physical toggle flip + actual automatically triggered live run.
+
+Score `v12` ruthlessly across ALL 12 machine-verifiable benchmark gates (`G01`–`G12`) with exact `MM:SS.ms` timestamps:
+1. `G01` Time-to-First-Value (TTFV <= 2.5s, live UI in frame 0)
+2. `G02` Live Animated Product UI Share (>= 55% of runtime)
+3. `G03` Pure Text / Offer Card Share (<= 15% of runtime; 4 × 0.250s wipes + Offer 31.750s-33.875s + Outro 33.875s-36.000s = 5.250s / 36.00s = 14.58%)
+4. `G04` Zero Frozen Stills / Zero Recycled Clips (0.0%; check for any frozen/static >0.5s frame or reused clip)
+5. `G05` Kinetic Beat-Tag Discipline & Zero "Four Eyes" Split Attention (2-3 words max, 0 subtitles, 100% opaque kinetic wipe BEFORE live demo, clean blue accent underline spacing, never simultaneous text over demo)
+6. `G06` Macro-to-Wide Camera Choreography & Framing (tight margins ~95% fill, safe macro zoom on typed text, flag ANY clipping, awkward crop, or dead dark margin!)
+7. `G07` Harness vs. Model Focus (flag `1M CONTEXT.` as a FAIL because 1M context is the `step-5` model, not the Desktop harness!)
+8. `G08` Authentic Real Desktop UI Fidelity (real unmodified Windows 11 Step Code Desktop, including real 1-Click Sites build + live site preview AND real Scheduled Tasks GitHub PR Summary toggle + triggered run)
+9. `G09` Audio-Visual Beat Sync & 500ms Silence Drop (31.250s-31.750s)
+10. `G10` Tactile Foley Presence (keystrokes, clicks, real physical ON/OFF toggle snap, odometer chime)
+11. `G11` Pill-Free Brand Outro (`platform.stepfun.ai/step-code` bare blue text, zero pill box)
+12. `G12` Truthful Disclosures Legibility (>= 22px, WCAG AAA contrast, held >= 2.0s)
+
+Output:
+1. A compact 12-row Markdown PASS/FAIL scorecard table (`Gate | Score | Exact Timestamp Evidence | Concrete Fix for v13`).
+2. Overall score (`X/12`) and Top 3 highest-impact fixes (if any gate fails).

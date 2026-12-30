@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.wav
+*_raw.wav
+_v*_th_*.png
+captures/
+judge_*_result.json
