@@ -53,6 +53,11 @@ TOTAL_FRAMES = int(round(DURATION * FPS))  # 2160
 SR = 48000
 WIPE_DUR = 0.250  # 15 frames = exact 1/8 note at 120 BPM; 4 * 0.250s = 1.000s
 
+CONTACT_STAMPS = (0.55, 4.20, 6.66, 9.60, 13.10, 16.40, 19.80, 22.80, 25.00, 29.20, 32.80, 34.90)
+THUMB_W, THUMB_H = 640, 360
+CONTACT_COLS, CONTACT_ROWS = 4, 3
+CONTACT_BG = (246, 247, 250)
+
 # Tighter, punchier studio bezel: 95% of 1080p frame!
 WIN_W, WIN_H = 1824, 1026
 WIN_X = (W - WIN_W) // 2   # 48
@@ -889,6 +894,38 @@ def draw_centered(d: ImageDraw.Draw, y: int, text: str, font, fill):
     bb = d.textbbox((0, 0), text, font=font)
     d.text(((W - (bb[2] - bb[0])) // 2, y), text, font=font, fill=fill)
 
+def map_stamps_to_frames(stamps, fps: int = FPS, total_frames: int = TOTAL_FRAMES) -> dict[int, list[int]]:
+    """Map each timestamp in `stamps` to a clamped frame index -> list of output slot indices."""
+    frame_to_slots: dict[int, list[int]] = {}
+    max_fi = total_frames - 1
+    for slot_idx, ts in enumerate(stamps):
+        fi = max(0, min(max_fi, int(round(ts * fps))))
+        frame_to_slots.setdefault(fi, []).append(slot_idx)
+    return frame_to_slots
+
+def capture_contact_thumbnail(canvas: Image.Image, size: tuple[int, int] = (THUMB_W, THUMB_H)) -> Image.Image:
+    """Resize a rendered RGB frame canvas to a contact-sheet thumbnail in memory."""
+    thumb = canvas.resize(size, Image.Resampling.LANCZOS)
+    if thumb.mode != "RGB":
+        thumb = thumb.convert("RGB")
+    return thumb
+
+def build_contact_sheet(
+    thumbs,
+    output_path: Path | None = None,
+    cols: int = CONTACT_COLS,
+    rows: int = CONTACT_ROWS,
+) -> Image.Image:
+    """Paste captured thumbnails in row-major order onto a 4x3 RGB contact sheet."""
+    sheet = Image.new("RGB", (THUMB_W * cols, THUMB_H * rows), CONTACT_BG)
+    for i, im in enumerate(thumbs):
+        if im is None:
+            continue
+        sheet.paste(im, ((i % cols) * THUMB_W, (i // cols) * THUMB_H))
+    if output_path is not None:
+        sheet.save(output_path, optimize=True)
+    return sheet
+
 def build_export_ffmpeg_cmd(master_wav=None, out_mp4=None, drive_mp4=None):
     master_wav = MASTER_WAV if master_wav is None else master_wav
     out_mp4 = OUT_MP4 if out_mp4 is None else out_mp4
@@ -909,7 +946,6 @@ def build_export_ffmpeg_cmd(master_wav=None, out_mp4=None, drive_mp4=None):
         "-movflags", "+faststart", "-shortest",
         str(drive_mp4),
     ]
-
 
 def render_frame_bytes(fi: int, clips: dict, wipes: list) -> bytes:
     t = fi / FPS
@@ -1049,7 +1085,15 @@ def get_frame_clip_id(fi: int, wipes: list) -> str | None:
     return cid
 
 
-def render_frames_to_process(proc, clips, wipes, workers=None, frame_indices=None):
+def render_frames_to_process(
+    proc,
+    clips,
+    wipes,
+    workers=None,
+    frame_indices=None,
+    stamp_frame_slots=None,
+    thumbs=None,
+):
     if workers is None:
         workers = get_render_workers()
     if frame_indices is None:
@@ -1133,6 +1177,12 @@ def render_frames_to_process(proc, clips, wipes, workers=None, frame_indices=Non
                 continue
         if stop_event.is_set():
             return
+        if stamp_frame_slots is not None and thumbs is not None:
+            slots = stamp_frame_slots.get(fi)
+            if slots is not None:
+                thumb = capture_contact_thumbnail(Image.frombytes("RGB", (W, H), frame_bytes))
+                for slot_idx in slots:
+                    thumbs[slot_idx] = thumb
         if fi % 360 == 0:
             print(f"[RENDER v12] {fi}/{TOTAL_FRAMES} ({fi / FPS:.1f}s)", flush=True)
 
@@ -1197,7 +1247,6 @@ def render_frames_to_process(proc, clips, wipes, workers=None, frame_indices=Non
     if writer_error[0] is not None:
         raise RuntimeError(f"FFmpeg pipe write failed ({writer_error[0]}): {err}") from writer_error[0]
 
-
 def main():
     print("[V12] Scanning visual foley (lazy per-clip decode)...", flush=True)
     clip_specs = get_clip_specs()
@@ -1212,24 +1261,24 @@ def main():
         (24.00, 24.25, "1-CLICK SITES."),
     ]
 
+    stamps = list(CONTACT_STAMPS)
+    stamp_frame_slots = map_stamps_to_frames(stamps, fps=FPS, total_frames=TOTAL_FRAMES)
+    thumbs: list[Image.Image | None] = [None] * len(stamps)
+
     with LazyClipManager(clip_specs, prefetch=get_clip_prefetch()) as clips:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        render_frames_to_process(proc, clips, wipes, workers=get_render_workers())
+        render_frames_to_process(
+            proc,
+            clips,
+            wipes,
+            workers=get_render_workers(),
+            stamp_frame_slots=stamp_frame_slots,
+            thumbs=thumbs,
+        )
     print(f"[DONE] Master v12: {OUT_MP4} ({OUT_MP4.stat().st_size / (1024*1024):.2f} MB)")
     print(f"[DONE] Drive copy: {DRIVE_MP4} ({DRIVE_MP4.stat().st_size / (1024*1024):.2f} MB)")
 
-    stamps = [0.55, 4.20, 6.66, 9.60, 13.10, 16.40, 19.80, 22.80, 25.00, 29.20, 32.80, 34.90]
-    thumbs = []
-    for idx, ts in enumerate(stamps):
-        tp = WORK_DIR / f"_v12_th_{idx}.png"
-        subprocess.run([FFMPEG, "-y", "-ss", str(ts), "-i", str(OUT_MP4), "-frames:v", "1", "-vf", "scale=640:360", str(tp)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        thumbs.append(Image.open(tp))
-    sheet = Image.new("RGB", (640 * 4, 360 * 3), (246, 247, 250))
-    for i, im in enumerate(thumbs):
-        sheet.paste(im, ((i % 4) * 640, (i // 4) * 360))
-    sheet.save(CONTACT_PNG, optimize=True)
-    for idx in range(len(stamps)):
-        (WORK_DIR / f"_v12_th_{idx}.png").unlink(missing_ok=True)
+    build_contact_sheet(thumbs, output_path=CONTACT_PNG)
     print(f"[DONE] Contact sheet: {CONTACT_PNG} ({CONTACT_PNG.stat().st_size // 1024} KB)")
 
 if __name__ == "__main__":
