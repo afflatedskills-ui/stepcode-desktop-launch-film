@@ -926,6 +926,27 @@ def build_contact_sheet(
         sheet.save(output_path, optimize=True)
     return sheet
 
+def build_export_ffmpeg_cmd(master_wav=None, out_mp4=None, drive_mp4=None):
+    master_wav = MASTER_WAV if master_wav is None else master_wav
+    out_mp4 = OUT_MP4 if out_mp4 is None else out_mp4
+    drive_mp4 = DRIVE_MP4 if drive_mp4 is None else drive_mp4
+    return [
+        FFMPEG, "-y",
+        "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
+        "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
+        "-i", str(master_wav),
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-movflags", "+faststart", "-shortest",
+        str(out_mp4),
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "23", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "48000",
+        "-movflags", "+faststart", "-shortest",
+        str(drive_mp4),
+    ]
+
 def render_frame_bytes(fi: int, clips: dict, wipes: list) -> bytes:
     t = fi / FPS
 
@@ -1116,7 +1137,7 @@ def render_frames_to_process(
                 if item is None:
                     break
                 proc.stdin.write(item)
-            if not stop_event.is_set() and proc.stdin is not None:
+            if not stop_event.is_set() and proc.stdin is not None and hasattr(proc.stdin, "flush"):
                 proc.stdin.flush()
         except BaseException as exc:
             writer_error[0] = exc
@@ -1232,17 +1253,7 @@ def main():
     keystrokes, enter_thocks, ui_clicks, toggle_snaps = detect_visual_foley(clip_specs)
     build_audio(keystrokes, enter_thocks, ui_clicks, toggle_snaps)
 
-    cmd = [
-        FFMPEG, "-y",
-        "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
-        "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
-        "-i", str(MASTER_WAV),
-        "-map", "0:v:0", "-map", "1:a:0",
-        "-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-        "-movflags", "+faststart", "-shortest",
-        str(OUT_MP4),
-    ]
+    cmd = build_export_ffmpeg_cmd(MASTER_WAV, OUT_MP4, DRIVE_MP4)
     wipes = [
         (6.50, 6.75, "LIVE DIFFS."),
         (12.50, 12.75, "PARALLEL TASKS."),
@@ -1265,13 +1276,6 @@ def main():
             thumbs=thumbs,
         )
     print(f"[DONE] Master v12: {OUT_MP4} ({OUT_MP4.stat().st_size / (1024*1024):.2f} MB)")
-
-    subprocess.run([
-        FFMPEG, "-y", "-i", str(OUT_MP4),
-        "-c:v", "libx264", "-preset", "medium", "-crf", "23", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
-        str(DRIVE_MP4),
-    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     print(f"[DONE] Drive copy: {DRIVE_MP4} ({DRIVE_MP4.stat().st_size / (1024*1024):.2f} MB)")
 
     build_contact_sheet(thumbs, output_path=CONTACT_PNG)

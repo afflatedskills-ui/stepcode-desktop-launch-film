@@ -175,11 +175,11 @@ def test_main_generates_contact_sheet_in_memory_without_post_drive_ffmpeg(tmp_pa
 
     def fake_popen(cmd, **kwargs):
         popen_calls.append(cmd)
+        drive_mp4.write_bytes(b"mock-drive-mp4")
         return _DummyPopen(out_mp4, returncode=0)
 
     def fake_run(cmd, **kwargs):
         run_calls.append(cmd)
-        drive_mp4.write_bytes(b"mock-drive-mp4")
         return mock.Mock(returncode=0)
 
     monkeypatch.setattr(v12.subprocess, "Popen", fake_popen)
@@ -187,10 +187,11 @@ def test_main_generates_contact_sheet_in_memory_without_post_drive_ffmpeg(tmp_pa
 
     v12.main()
 
-    # Exactly 1 Popen (OUT_MP4) and 1 run (DRIVE_MP4); zero FFmpeg calls after DRIVE_MP4
+    # Single FFmpeg Popen produces both OUT_MP4 and DRIVE_MP4; zero subprocess.run calls needed
     assert len(popen_calls) == 1
-    assert len(run_calls) == 1
-    assert str(drive_mp4) in run_calls[0]
+    assert str(out_mp4) in popen_calls[0]
+    assert str(drive_mp4) in popen_calls[0]
+    assert len(run_calls) == 0
 
     # Zero temporary thumbnail files created
     assert list(tmp_path.glob("_v12_th_*.png")) == []
