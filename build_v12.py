@@ -408,26 +408,87 @@ def build_base_porcelain():
     return np.array(base, dtype=np.float32)
 
 BASE_BG_NP = build_base_porcelain()
-YY, XX = np.mgrid[0:H, 0:W].astype(np.float32)
+XS = np.arange(W, dtype=np.float32)
+YS = np.arange(H, dtype=np.float32)
+_INV_S1_SQ = np.float32(-1.0 / (740.0 ** 2))
+_INV_S2_SQ = np.float32(-1.0 / (660.0 ** 2))
+_INV_SWEEP_SQ = np.float32(-1.0 / (220.0 ** 2))
+_INNER_Y0 = WIN_Y + WIN_RADIUS
+_INNER_Y1 = WIN_Y + WIN_H - WIN_RADIUS
+_INNER_X0 = WIN_X + WIN_RADIUS
+_INNER_X1 = WIN_X + WIN_W - WIN_RADIUS
+_BORDER_STRIPS = (
+    (slice(0, _INNER_Y0), slice(0, W)),
+    (slice(_INNER_Y1, H), slice(0, W)),
+    (slice(_INNER_Y0, _INNER_Y1), slice(0, _INNER_X0)),
+    (slice(_INNER_Y0, _INNER_Y1), slice(_INNER_X1, W)),
+)
+_BORDER_BUF = np.clip(BASE_BG_NP, 0, 255).astype(np.uint8)
 
-def render_porcelain_bg(t: float, sweep_boost: float = 0.0) -> Image.Image:
-    cx1 = W * (0.50 + 0.18 * math.sin(t * 0.55))
-    cy1 = H * (0.44 + 0.14 * math.cos(t * 0.45))
-    g1 = np.exp(-(((XX - cx1) ** 2 + (YY - cy1) ** 2) / (740.0 ** 2)))
-    cx2 = W * (0.50 - 0.20 * math.cos(t * 0.40))
-    cy2 = H * (0.60 + 0.12 * math.sin(t * 0.52))
-    g2 = np.exp(-(((XX - cx2) ** 2 + (YY - cy2) ** 2) / (660.0 ** 2)))
-    img = BASE_BG_NP.copy()
-    img[:, :, 0] += g1 * 6.0 - g2 * 4.0
-    img[:, :, 1] += g1 * 8.0 + g2 * 2.0
-    img[:, :, 2] += g1 * 13.0 + g2 * 11.0
-    if sweep_boost > 0.0:
-        sx = (t * 640.0) % (W + 600) - 300
-        band = np.exp(-(((XX - sx - (YY - H * 0.5) * 0.35) ** 2) / (220.0 ** 2)))
-        img[:, :, 0] += band * 10.0 * sweep_boost
-        img[:, :, 1] += band * 13.0 * sweep_boost
-        img[:, :, 2] += band * 19.0 * sweep_boost
+def _lobe_vectors(t: float):
+    cx1 = np.float32(W * (0.50 + 0.18 * math.sin(t * 0.55)))
+    cy1 = np.float32(H * (0.44 + 0.14 * math.cos(t * 0.45)))
+    gx1 = np.exp(((XS - cx1) ** 2) * _INV_S1_SQ)
+    gy1 = np.exp(((YS - cy1) ** 2) * _INV_S1_SQ)
+    cx2 = np.float32(W * (0.50 - 0.20 * math.cos(t * 0.40)))
+    cy2 = np.float32(H * (0.60 + 0.12 * math.sin(t * 0.52)))
+    gx2 = np.exp(((XS - cx2) ** 2) * _INV_S2_SQ)
+    gy2 = np.exp(((YS - cy2) ** 2) * _INV_S2_SQ)
+    return gx1, gy1, gx2, gy2
+
+def _add_porcelain_sweep(
+    img: np.ndarray,
+    t: float,
+    sweep_boost: float,
+    ys_sl: slice = slice(None),
+    xs_sl: slice = slice(None),
+) -> np.ndarray:
+    sx = np.float32((t * 640.0) % (W + 600) - 300)
+    x_term = XS[xs_sl] - sx
+    y_term = (YS[ys_sl] - np.float32(H * 0.5)) * np.float32(0.35)
+    band = x_term[None, :] - y_term[:, None]
+    band *= band
+    band *= _INV_SWEEP_SQ
+    np.exp(band, out=band)
+    sb = np.float32(sweep_boost)
+    img[:, :, 0] += band * (np.float32(10.0) * sb)
+    img[:, :, 1] += band * (np.float32(13.0) * sb)
+    img[:, :, 2] += band * (np.float32(19.0) * sb)
+    return img
+
+def _bg_array_to_image(img: np.ndarray) -> Image.Image:
     return Image.fromarray(np.clip(img, 0, 255).astype(np.uint8), mode="RGB")
+
+def render_porcelain_base(t: float) -> np.ndarray:
+    gx1, gy1, gx2, gy2 = _lobe_vectors(t)
+    g1 = gy1[:, None] * gx1[None, :]
+    g2 = gy2[:, None] * gx2[None, :]
+    img = BASE_BG_NP.copy()
+    img[:, :, 0] += g1 * np.float32(6.0) - g2 * np.float32(4.0)
+    img[:, :, 1] += g1 * np.float32(8.0) + g2 * np.float32(2.0)
+    img[:, :, 2] += g1 * np.float32(13.0) + g2 * np.float32(11.0)
+    return img
+
+def render_porcelain_bg(t: float, sweep_boost: float = 0.0, border_only: bool = False) -> Image.Image:
+    if border_only:
+        gx1, gy1, gx2, gy2 = _lobe_vectors(t)
+        for ys_sl, xs_sl in _BORDER_STRIPS:
+            g1 = gy1[ys_sl, None] * gx1[None, xs_sl]
+            g2 = gy2[ys_sl, None] * gx2[None, xs_sl]
+            strip = BASE_BG_NP[ys_sl, xs_sl].copy()
+            strip[:, :, 0] += g1 * np.float32(6.0) - g2 * np.float32(4.0)
+            strip[:, :, 1] += g1 * np.float32(8.0) + g2 * np.float32(2.0)
+            strip[:, :, 2] += g1 * np.float32(13.0) + g2 * np.float32(11.0)
+            if sweep_boost > 0.0:
+                _add_porcelain_sweep(strip, t, sweep_boost, ys_sl, xs_sl)
+            np.clip(strip, 0, 255, out=strip)
+            _BORDER_BUF[ys_sl, xs_sl] = strip.astype(np.uint8)
+        return Image.fromarray(_BORDER_BUF, mode="RGB")
+
+    img = render_porcelain_base(t)
+    if sweep_boost > 0.0:
+        _add_porcelain_sweep(img, t, sweep_boost)
+    return _bg_array_to_image(img)
 
 def render_macro_window(frame_np: np.ndarray, zoom: float, fx: float, fy: float) -> Image.Image:
     sh, sw, _ = frame_np.shape
@@ -520,7 +581,11 @@ def main():
             canvas = render_opaque_title_wipe(wipe_hit[0], wipe_hit[1])
 
         elif t < 31.75:
-            canvas = render_porcelain_bg(t, sweep_boost=0.0)
+            if t >= 31.25:
+                base_bg = render_porcelain_base(t)
+                canvas = _bg_array_to_image(base_bg)
+            else:
+                canvas = render_porcelain_bg(t, sweep_boost=0.0, border_only=True)
             cid, frac = get_clip_frac(min(t, 31.249))
             src = sample_clip(clips[cid], frac)
 
@@ -583,7 +648,8 @@ def main():
             if t >= 31.25:
                 # Tighter opacity curve so live UI stays visible until 31.70s (protects G03 <= 15%!)
                 p_sil = ease_in_out_cubic((t - 31.25) / 0.50)
-                fade_bg = render_porcelain_bg(t, sweep_boost=1.0)
+                _add_porcelain_sweep(base_bg, t, sweep_boost=1.0)
+                fade_bg = _bg_array_to_image(base_bg)
                 canvas.paste(SHADOW_IMG, (WIN_X - SHADOW_PAD, WIN_Y - SHADOW_PAD), SHADOW_IMG)
                 canvas.paste(win_img, (WIN_X, WIN_Y), WIN_MASK)
                 canvas = Image.blend(canvas, fade_bg, p_sil ** 1.45)
