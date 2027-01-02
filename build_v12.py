@@ -428,6 +428,81 @@ ImageDraw.Draw(SHADOW_IMG).rounded_rectangle(
 )
 SHADOW_IMG = SHADOW_IMG.filter(ImageFilter.GaussianBlur(radius=18))
 
+_SHADOW_X = WIN_X - SHADOW_PAD  # 12
+_SHADOW_Y = WIN_Y - SHADOW_PAD  # -9
+_SHADOW_CLIP_X0 = max(0, _SHADOW_X)
+_SHADOW_CLIP_Y0 = max(0, _SHADOW_Y)
+_SHADOW_CLIP_X1 = min(W, _SHADOW_X + SHADOW_IMG.width)
+_SHADOW_CLIP_Y1 = min(H, _SHADOW_Y + SHADOW_IMG.height)
+
+def _slice_shadow_strip(cx0: int, cy0: int, cx1: int, cy1: int):
+    crop_box = (cx0 - _SHADOW_X, cy0 - _SHADOW_Y, cx1 - _SHADOW_X, cy1 - _SHADOW_Y)
+    return (SHADOW_IMG.crop(crop_box), (cx0, cy0))
+
+_SHADOW_STRIPS = (
+    _slice_shadow_strip(_SHADOW_CLIP_X0, _SHADOW_CLIP_Y0, _SHADOW_CLIP_X1, WIN_Y),
+    _slice_shadow_strip(_SHADOW_CLIP_X0, WIN_Y + WIN_H, _SHADOW_CLIP_X1, _SHADOW_CLIP_Y1),
+    _slice_shadow_strip(_SHADOW_CLIP_X0, WIN_Y, WIN_X, WIN_Y + WIN_H),
+    _slice_shadow_strip(WIN_X + WIN_W, WIN_Y, _SHADOW_CLIP_X1, WIN_Y + WIN_H),
+)
+
+def _build_shadow_corners():
+    r = WIN_RADIUS
+    corner_offsets = (
+        (0, 0),
+        (WIN_W - r, 0),
+        (0, WIN_H - r),
+        (WIN_W - r, WIN_H - r),
+    )
+    corners = []
+    for ox, oy in corner_offsets:
+        cx, cy = WIN_X + ox, WIN_Y + oy
+        canvas_box = (cx, cy, cx + r, cy + r)
+        shadow_patch = SHADOW_IMG.crop(
+            (cx - _SHADOW_X, cy - _SHADOW_Y, cx + r - _SHADOW_X, cy + r - _SHADOW_Y)
+        )
+        mask_patch = WIN_MASK.crop((ox, oy, ox + r, oy + r))
+        inv_mask = mask_patch.point(lambda v: 255 - v)
+        corners.append((canvas_box, (cx, cy), shadow_patch, inv_mask))
+    return tuple(corners)
+
+_SHADOW_CORNERS = _build_shadow_corners()
+
+def composite_window(canvas: Image.Image, win_img: Image.Image) -> None:
+    for strip, pos in _SHADOW_STRIPS:
+        canvas.paste(strip, pos, strip)
+    restored_corners = []
+    for canvas_box, pos, shadow_patch, inv_mask in _SHADOW_CORNERS:
+        corner_bg = canvas.crop(canvas_box)
+        corner_bg.paste(shadow_patch, (0, 0), shadow_patch)
+        restored_corners.append((corner_bg, pos, inv_mask))
+    canvas.paste(win_img, (WIN_X, WIN_Y))
+    for corner_bg, pos, inv_mask in restored_corners:
+        canvas.paste(corner_bg, pos, inv_mask)
+
+def _build_offer_overlay() -> Image.Image:
+    ov = Image.new("RGBA", (666, 666), (0, 0, 0, 0))
+    ImageDraw.Draw(ov).ellipse(
+        [333 - 330, 333 - 330, 333 + 330, 333 + 330],
+        fill=(0, 102, 255, 16),
+        outline=(0, 102, 255, 58),
+        width=3,
+    )
+    return ov
+
+def _build_outro_overlay() -> Image.Image:
+    ov = Image.new("RGBA", (444, 444), (0, 0, 0, 0))
+    ImageDraw.Draw(ov).ellipse(
+        [222 - 220, 222 - 220, 222 + 220, 222 + 220],
+        fill=(0, 102, 255, 14),
+    )
+    return ov
+
+_OFFER_OVERLAY = _build_offer_overlay()
+_OFFER_OVERLAY_POS = (W // 2 - 333, H // 2 - 333)
+_OUTRO_OVERLAY = _build_outro_overlay()
+_OUTRO_OVERLAY_POS = (W // 2 - 222, 320 - 222)
+
 def build_base_porcelain():
     base = Image.new("RGB", (W, H), (246, 247, 250))
     d = ImageDraw.Draw(base)
@@ -652,15 +727,13 @@ def render_frame_bytes(fi: int, clips: dict, wipes: list) -> bytes:
             p_sil = ease_in_out_cubic((t - 31.25) / 0.50)
             _add_porcelain_sweep(base_bg, t, sweep_boost=1.0)
             fade_bg = _bg_array_to_image(base_bg)
-            canvas.paste(SHADOW_IMG, (WIN_X - SHADOW_PAD, WIN_Y - SHADOW_PAD), SHADOW_IMG)
-            canvas.paste(win_img, (WIN_X, WIN_Y), WIN_MASK)
+            composite_window(canvas, win_img)
             canvas = Image.blend(canvas, fade_bg, p_sil ** 1.45)
             d = ImageDraw.Draw(canvas)
             rad = int(120 + p_sil * 420)
             d.ellipse([W // 2 - rad, H // 2 - rad, W // 2 + rad, H // 2 + rad], outline=(0, 102, 255), width=max(1, int(4 * (1.0 - p_sil))))
         else:
-            canvas.paste(SHADOW_IMG, (WIN_X - SHADOW_PAD, WIN_Y - SHADOW_PAD), SHADOW_IMG)
-            canvas.paste(win_img, (WIN_X, WIN_Y), WIN_MASK)
+            composite_window(canvas, win_img)
             d = ImageDraw.Draw(canvas)
             d.rounded_rectangle([WIN_X, WIN_Y, WIN_X + WIN_W - 1, WIN_Y + WIN_H - 1], radius=WIN_RADIUS, outline=(218, 224, 236), width=2)
 
@@ -668,10 +741,7 @@ def render_frame_bytes(fi: int, clips: dict, wipes: list) -> bytes:
         lt = t - 31.75
         fonts = _get_thread_fonts()
         canvas = render_porcelain_bg(t, sweep_boost=1.0)
-        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        od = ImageDraw.Draw(ov)
-        od.ellipse([W // 2 - 330, H // 2 - 330, W // 2 + 330, H // 2 + 330], fill=(0, 102, 255, 16), outline=(0, 102, 255, 58), width=3)
-        canvas.paste(ov, (0, 0), ov)
+        canvas.paste(_OFFER_OVERLAY, _OFFER_OVERLAY_POS, _OFFER_OVERLAY)
         d = ImageDraw.Draw(canvas)
         draw_centered(d, 355, "STEP CODE DESKTOP", fonts["offer_kick"], (0, 102, 255))
         val = min(99, int(100 * ease_out_cubic(lt / 1.000))) if lt < 1.000 else 100
@@ -684,10 +754,7 @@ def render_frame_bytes(fi: int, clips: dict, wipes: list) -> bytes:
         lt = t - 33.875
         fonts = _get_thread_fonts()
         canvas = render_porcelain_bg(t, sweep_boost=0.8)
-        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        od = ImageDraw.Draw(ov)
-        od.ellipse([W // 2 - 220, 320 - 220, W // 2 + 220, 320 + 220], fill=(0, 102, 255, 14))
-        canvas.paste(ov, (0, 0), ov)
+        canvas.paste(_OUTRO_OVERLAY, _OUTRO_OVERLAY_POS, _OUTRO_OVERLAY)
         d = ImageDraw.Draw(canvas)
         draw_step_emblem(d, W // 2, 340, 1.35, lt * 3.0)
         draw_centered(d, 468, "Step Code Desktop", fonts["outro_title"], (15, 23, 42))
