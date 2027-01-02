@@ -16,6 +16,7 @@ Fixes all 3 surgical micro-items from v11's Gemini 4 Neon Extra High Agentic Jud
 import math
 import os
 import subprocess
+import threading
 import wave
 from pathlib import Path
 import numpy as np
@@ -534,6 +535,27 @@ def draw_centered(d: ImageDraw.Draw, y: int, text: str, font, fill):
     bb = d.textbbox((0, 0), text, font=font)
     d.text(((W - (bb[2] - bb[0])) // 2, y), text, font=font, fill=fill)
 
+def build_export_ffmpeg_cmd(master_wav=None, out_mp4=None, drive_mp4=None):
+    master_wav = MASTER_WAV if master_wav is None else master_wav
+    out_mp4 = OUT_MP4 if out_mp4 is None else out_mp4
+    drive_mp4 = DRIVE_MP4 if drive_mp4 is None else drive_mp4
+    return [
+        FFMPEG, "-y",
+        "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
+        "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
+        "-i", str(master_wav),
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-movflags", "+faststart", "-shortest",
+        str(out_mp4),
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "23", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "48000",
+        "-movflags", "+faststart", "-shortest",
+        str(drive_mp4),
+    ]
+
 def main():
     print("[V12] Loading live Windows 11 clips...", flush=True)
     clips = {
@@ -548,18 +570,14 @@ def main():
     keystrokes, enter_thocks, ui_clicks, toggle_snaps = detect_visual_foley(clips)
     build_audio(keystrokes, enter_thocks, ui_clicks, toggle_snaps)
 
-    cmd = [
-        FFMPEG, "-y",
-        "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
-        "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
-        "-i", str(MASTER_WAV),
-        "-map", "0:v:0", "-map", "1:a:0",
-        "-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-        "-movflags", "+faststart", "-shortest",
-        str(OUT_MP4),
-    ]
+    cmd = build_export_ffmpeg_cmd(MASTER_WAV, OUT_MP4, DRIVE_MP4)
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    stderr_chunks = []
+    def _drain_stderr():
+        if proc.stderr is not None:
+            stderr_chunks.append(proc.stderr.read())
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
 
     wipes = [
         (6.50, 6.75, "LIVE DIFFS."),
@@ -690,23 +708,25 @@ def main():
             draw_centered(d, 574, "platform.stepfun.ai/step-code", F_OUTRO_URL, (0, 102, 255))
             draw_centered(d, 954, "Unofficial Community Showcase · Not affiliated with StepFun", F_DISC, (15, 23, 42))
 
-        proc.stdin.write(canvas.tobytes())
+        try:
+            proc.stdin.write(canvas.tobytes())
+        except BrokenPipeError:
+            break
         if fi % 360 == 0:
             print(f"[RENDER v12] {fi}/{TOTAL_FRAMES} ({t:.1f}s)", flush=True)
 
-    proc.stdin.close()
-    err = proc.stderr.read().decode("utf-8", errors="ignore")
+    try:
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
     rc = proc.wait()
+    stderr_thread.join()
+    if proc.stderr is not None:
+        proc.stderr.close()
+    err = b"".join(stderr_chunks).decode("utf-8", errors="ignore")
     if rc != 0:
         raise RuntimeError(f"FFmpeg failed ({rc}): {err}")
     print(f"[DONE] Master v12: {OUT_MP4} ({OUT_MP4.stat().st_size / (1024*1024):.2f} MB)")
-
-    subprocess.run([
-        FFMPEG, "-y", "-i", str(OUT_MP4),
-        "-c:v", "libx264", "-preset", "medium", "-crf", "23", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
-        str(DRIVE_MP4),
-    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     print(f"[DONE] Drive copy: {DRIVE_MP4} ({DRIVE_MP4.stat().st_size / (1024*1024):.2f} MB)")
 
     stamps = [0.55, 4.20, 6.66, 9.60, 13.10, 16.40, 19.80, 22.80, 25.00, 29.20, 32.80, 34.90]
