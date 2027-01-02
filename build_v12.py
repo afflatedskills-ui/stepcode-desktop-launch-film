@@ -47,6 +47,11 @@ TOTAL_FRAMES = int(round(DURATION * FPS))  # 2160
 SR = 48000
 WIPE_DUR = 0.250  # 15 frames = exact 1/8 note at 120 BPM; 4 * 0.250s = 1.000s
 
+CONTACT_STAMPS = (0.55, 4.20, 6.66, 9.60, 13.10, 16.40, 19.80, 22.80, 25.00, 29.20, 32.80, 34.90)
+THUMB_W, THUMB_H = 640, 360
+CONTACT_COLS, CONTACT_ROWS = 4, 3
+CONTACT_BG = (246, 247, 250)
+
 # Tighter, punchier studio bezel: 95% of 1080p frame!
 WIN_W, WIN_H = 1824, 1026
 WIN_X = (W - WIN_W) // 2   # 48
@@ -534,6 +539,38 @@ def draw_centered(d: ImageDraw.Draw, y: int, text: str, font, fill):
     bb = d.textbbox((0, 0), text, font=font)
     d.text(((W - (bb[2] - bb[0])) // 2, y), text, font=font, fill=fill)
 
+def map_stamps_to_frames(stamps, fps: int = FPS, total_frames: int = TOTAL_FRAMES) -> dict[int, list[int]]:
+    """Map each timestamp in `stamps` to a clamped frame index -> list of output slot indices."""
+    frame_to_slots: dict[int, list[int]] = {}
+    max_fi = total_frames - 1
+    for slot_idx, ts in enumerate(stamps):
+        fi = max(0, min(max_fi, int(round(ts * fps))))
+        frame_to_slots.setdefault(fi, []).append(slot_idx)
+    return frame_to_slots
+
+def capture_contact_thumbnail(canvas: Image.Image, size: tuple[int, int] = (THUMB_W, THUMB_H)) -> Image.Image:
+    """Resize a rendered RGB frame canvas to a contact-sheet thumbnail in memory."""
+    thumb = canvas.resize(size, Image.Resampling.LANCZOS)
+    if thumb.mode != "RGB":
+        thumb = thumb.convert("RGB")
+    return thumb
+
+def build_contact_sheet(
+    thumbs,
+    output_path: Path | None = None,
+    cols: int = CONTACT_COLS,
+    rows: int = CONTACT_ROWS,
+) -> Image.Image:
+    """Paste captured thumbnails in row-major order onto a 4x3 RGB contact sheet."""
+    sheet = Image.new("RGB", (THUMB_W * cols, THUMB_H * rows), CONTACT_BG)
+    for i, im in enumerate(thumbs):
+        if im is None:
+            continue
+        sheet.paste(im, ((i % cols) * THUMB_W, (i // cols) * THUMB_H))
+    if output_path is not None:
+        sheet.save(output_path, optimize=True)
+    return sheet
+
 def main():
     print("[V12] Loading live Windows 11 clips...", flush=True)
     clips = {
@@ -567,6 +604,10 @@ def main():
         (18.50, 18.75, "SCHEDULED TASKS."),
         (24.00, 24.25, "1-CLICK SITES."),
     ]
+
+    stamps = list(CONTACT_STAMPS)
+    stamp_frame_slots = map_stamps_to_frames(stamps, fps=FPS, total_frames=TOTAL_FRAMES)
+    thumbs: list[Image.Image | None] = [None] * len(stamps)
 
     for fi in range(TOTAL_FRAMES):
         t = fi / FPS
@@ -690,6 +731,12 @@ def main():
             draw_centered(d, 574, "platform.stepfun.ai/step-code", F_OUTRO_URL, (0, 102, 255))
             draw_centered(d, 954, "Unofficial Community Showcase · Not affiliated with StepFun", F_DISC, (15, 23, 42))
 
+        slots = stamp_frame_slots.get(fi)
+        if slots is not None:
+            thumb = capture_contact_thumbnail(canvas)
+            for slot_idx in slots:
+                thumbs[slot_idx] = thumb
+
         proc.stdin.write(canvas.tobytes())
         if fi % 360 == 0:
             print(f"[RENDER v12] {fi}/{TOTAL_FRAMES} ({t:.1f}s)", flush=True)
@@ -709,18 +756,7 @@ def main():
     ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     print(f"[DONE] Drive copy: {DRIVE_MP4} ({DRIVE_MP4.stat().st_size / (1024*1024):.2f} MB)")
 
-    stamps = [0.55, 4.20, 6.66, 9.60, 13.10, 16.40, 19.80, 22.80, 25.00, 29.20, 32.80, 34.90]
-    thumbs = []
-    for idx, ts in enumerate(stamps):
-        tp = WORK_DIR / f"_v12_th_{idx}.png"
-        subprocess.run([FFMPEG, "-y", "-ss", str(ts), "-i", str(OUT_MP4), "-frames:v", "1", "-vf", "scale=640:360", str(tp)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        thumbs.append(Image.open(tp))
-    sheet = Image.new("RGB", (640 * 4, 360 * 3), (246, 247, 250))
-    for i, im in enumerate(thumbs):
-        sheet.paste(im, ((i % 4) * 640, (i // 4) * 360))
-    sheet.save(CONTACT_PNG, optimize=True)
-    for idx in range(len(stamps)):
-        (WORK_DIR / f"_v12_th_{idx}.png").unlink(missing_ok=True)
+    build_contact_sheet(thumbs, output_path=CONTACT_PNG)
     print(f"[DONE] Contact sheet: {CONTACT_PNG} ({CONTACT_PNG.stat().st_size // 1024} KB)")
 
 if __name__ == "__main__":
