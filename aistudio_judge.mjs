@@ -6,7 +6,68 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export function buildPollExpression(includeLogFields = false) {
+  const logFieldsCode = includeLogFields
+    ? `
+      const agCount = ((document.body?.textContent || "").match(/\\bAgentic\\b/g) || []).length;
+      const head = txt.slice(0, 120).replace(/\\n/g, " | ");
+      return { running, turnsCount: turns.length, txtLen: txt.length, agCount, head };`
+    : `
+      return { running, turnsCount: turns.length, txtLen: txt.length };`;
+  return `(() => {
+      const running = [...document.querySelectorAll("button")].some(b => (/stop/i.test(b.textContent || "") || /stop/i.test(b.getAttribute("aria-label") || "")) && b.getBoundingClientRect().width > 0);
+      const turns = [...document.querySelectorAll("ms-chat-turn")];
+      const modelTurns = turns.filter(t => t.querySelector("[data-turn-role='Model']") || /model/i.test(t.getAttribute("data-turn-role") || "") || /^more_vert\\s*Model/i.test((t.textContent || "").trim()));
+      const last = modelTurns[modelTurns.length - 1] || turns[turns.length - 1];
+      const txt = last ? (last.textContent || "") : "";${logFieldsCode}
+    })()`;
+}
+
+export function buildFinalFetchExpression() {
+  return `(() => {
+      const running = [...document.querySelectorAll("button")].some(b => (/stop/i.test(b.innerText || "") || /stop/i.test(b.getAttribute("aria-label") || "")) && b.getBoundingClientRect().width > 0);
+      const turns = [...document.querySelectorAll("ms-chat-turn")];
+      const modelTurns = turns.filter(t => t.querySelector("[data-turn-role='Model']") || /model/i.test(t.getAttribute("data-turn-role") || "") || /^more_vert\\s*Model/i.test((t.innerText || "").trim()));
+      const last = modelTurns[modelTurns.length - 1] || turns[turns.length - 1];
+      const txt = last ? (last.innerText || "") : "";
+      const agCount = ((document.body?.innerText || "").match(/\\bAgentic\\b/g) || []).length;
+      return { running, url: location.href, agCount, turnsCount: turns.length, txtLen: txt.length, head: txt.slice(0, 120).replace(/\\n/g, " | "), txt };
+    })()`;
+}
+
+export async function pollForCompletion({
+  ev,
+  sleepFn = sleep,
+  log = console.log,
+  maxIterations = 140,
+  pollIntervalMs = 3000,
+  settleDelayMs = 3500,
+}) {
+  let finalData = null;
+  for (let i = 0; i < maxIterations; i++) {
+    await sleepFn(pollIntervalMs);
+    const isLogTick = i % 5 === 0;
+    const st = await ev(buildPollExpression(isLogTick));
+    if (isLogTick) {
+      log(`[JUDGE] t=${(i + 1) * 3}s running=${st.running} turns=${st.turnsCount} ag=${st.agCount} len=${st.txtLen} head="${st.head}"`);
+    }
+    if (!st.running && st.turnsCount >= 2 && st.txtLen > 500) {
+      await sleepFn(settleDelayMs);
+      const finalCandidate = await ev(buildFinalFetchExpression());
+      if (!finalCandidate.running && finalCandidate.turnsCount >= 2 && finalCandidate.txt.length > 500) {
+        finalData = finalCandidate;
+        break;
+      }
+    }
+  }
+  return finalData;
+}
+
+async function main() {
 const [videoPathArg, promptFile, outJsonPath] = process.argv.slice(2);
 const videoPath = videoPathArg ? path.resolve(videoPathArg) : "";
 if (!videoPath || !promptFile || !outJsonPath) {
@@ -14,7 +75,6 @@ if (!videoPath || !promptFile || !outJsonPath) {
   process.exit(1);
 }
 const promptText = fs.readFileSync(promptFile, "utf8");
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const ver = await (await fetch("http://127.0.0.1:9222/json/version")).json();
 const bws = new WebSocket(ver.webSocketDebuggerUrl);
@@ -196,28 +256,7 @@ try {
   console.log("[JUDGE] Prompt sent! Waiting for gemini-4-neon Extra High Agentic...");
 
   // 5. Wait for completion (up to 7 minutes, logging status every 15s)
-  let finalData = null;
-  for (let i = 0; i < 140; i++) {
-    await sleep(3000);
-    const st = await ev(`(() => {
-      const running = [...document.querySelectorAll("button")].some(b => /stop/i.test(b.innerText || b.getAttribute("aria-label") || "") && b.getBoundingClientRect().width > 0);
-      const turns = [...document.querySelectorAll("ms-chat-turn")];
-      const modelTurns = turns.filter(t => t.querySelector("[data-turn-role='Model']") || /model/i.test(t.getAttribute("data-turn-role") || "") || /^more_vert\\s*Model/i.test(t.innerText.trim()));
-      const last = modelTurns[modelTurns.length - 1] || turns[turns.length - 1];
-      const txt = last ? last.innerText : "";
-      const agCount = (document.body.innerText.match(/\\bAgentic\\b/g) || []).length;
-      return { running, url: location.href, agCount, turnsCount: turns.length, txtLen: txt.length, head: txt.slice(0, 120).replace(/\\n/g, " | "), txt };
-    })()`);
-    if (i % 5 === 0) {
-      console.log(`[JUDGE] t=${(i + 1) * 3}s running=${st.running} turns=${st.turnsCount} ag=${st.agCount} len=${st.txtLen} head="${st.head}"`);
-    }
-    if (!st.running && st.turnsCount >= 2 && st.txtLen > 500) {
-      await sleep(3500);
-      st.url = await ev(`location.href`);
-      finalData = st;
-      break;
-    }
-  }
+  const finalData = await pollForCompletion({ ev, sleepFn: sleep, log: console.log });
   if (!finalData) throw new Error("Timed out waiting for Judge Pass");
   fs.writeFileSync(outJsonPath, JSON.stringify({ preGate, ...finalData }, null, 2));
   console.log("[JUDGE] DONE! URL:", finalData.url, "postAgenticCount:", finalData.agCount, "len:", finalData.txtLen);
@@ -225,4 +264,13 @@ try {
   if (ws) try { ws.close(); } catch {}
   try { await bsend("Target.closeTarget", { targetId }); } catch {}
   bws.close();
+}
+}
+
+const isDirectRun = Boolean(
+  process.argv[1] &&
+  fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(fileURLToPath(import.meta.url))
+);
+if (isDirectRun) {
+  await main();
 }
