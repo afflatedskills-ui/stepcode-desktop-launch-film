@@ -167,7 +167,9 @@ def test_main_generates_contact_sheet_in_memory_without_post_drive_ffmpeg(tmp_pa
     monkeypatch.setattr(
         v12,
         "render_macro_window",
-        lambda frame_np, zoom, fx, fy: win_cache[tuple(int(c) for c in frame_np[0, 0])],
+        lambda frame_src, zoom, fx, fy, **kw: win_cache[
+            frame_src.getpixel((0, 0)) if isinstance(frame_src, Image.Image) else tuple(int(c) for c in frame_src[0, 0])
+        ],
     )
 
     popen_calls = []
@@ -237,7 +239,11 @@ def test_main_does_not_write_contact_sheet_when_encode_fails(tmp_path: Path, mon
     monkeypatch.setattr(
         v12,
         "render_macro_window",
-        lambda frame_np, zoom, fx, fy: Image.new("RGB", (v12.WIN_W, v12.WIN_H), tuple(int(c) for c in frame_np[0, 0])),
+        lambda frame_src, zoom, fx, fy, **kw: Image.new(
+            "RGB",
+            (v12.WIN_W, v12.WIN_H),
+            frame_src.getpixel((0, 0)) if isinstance(frame_src, Image.Image) else tuple(int(c) for c in frame_src[0, 0]),
+        ),
     )
     monkeypatch.setattr(v12.subprocess, "Popen", lambda cmd, **kw: _DummyPopen(out_mp4, returncode=1))
     monkeypatch.setattr(v12.subprocess, "run", mock.Mock(side_effect=AssertionError("DRIVE_MP4 must not run")))

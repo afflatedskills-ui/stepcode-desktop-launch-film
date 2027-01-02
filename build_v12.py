@@ -20,7 +20,7 @@ import queue
 import subprocess
 import threading
 import wave
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -408,9 +408,12 @@ class LazyClipManager:
             self._active_cid = None
         gc.collect()
 
-def sample_clip(arr, frac):
+def sample_clip_index(arr, frac: float) -> int:
     frac = max(0.0, min(0.999, frac))
-    return arr[int(frac * (len(arr) - 1))]
+    return int(frac * (len(arr) - 1))
+
+def sample_clip(arr, frac):
+    return arr[sample_clip_index(arr, frac)]
 
 def get_clip_frac(t: float):
     if t < 6.50:
@@ -924,14 +927,151 @@ def render_porcelain_bg(t: float, sweep_boost: float = 0.0, border_only: bool = 
         _add_porcelain_sweep(img, t, sweep_boost)
     return _bg_array_to_image(img)
 
-def render_macro_window(frame_np: np.ndarray, zoom: float, fx: float, fy: float) -> Image.Image:
-    sh, sw, _ = frame_np.shape
+def compute_macro_crop_box(
+    sw: int, sh: int, zoom: float, fx: float, fy: float
+) -> tuple[int, int, int, int]:
     cw = sw / zoom
     ch = sh / zoom
     x0 = max(0.0, min(sw - cw, fx * sw - cw / 2.0))
     y0 = max(0.0, min(sh - ch, fy * sh - ch / 2.0))
-    pil = Image.fromarray(frame_np, mode="RGB")
-    return pil.crop((x0, y0, x0 + cw, y0 + ch)).resize((WIN_W, WIN_H), Image.Resampling.LANCZOS)
+    return (int(round(x0)), int(round(y0)), int(round(x0 + cw)), int(round(y0 + ch)))
+
+def render_macro_window(
+    frame: Image.Image | np.ndarray,
+    zoom: float,
+    fx: float,
+    fy: float,
+    crop_box: tuple[int, int, int, int] | None = None,
+) -> Image.Image:
+    if isinstance(frame, Image.Image):
+        pil = frame
+        sw, sh = pil.size
+    else:
+        sh, sw, _ = frame.shape
+        pil = Image.fromarray(frame, mode="RGB")
+    if crop_box is None:
+        crop_box = compute_macro_crop_box(sw, sh, zoom, fx, fy)
+    return pil.resize((WIN_W, WIN_H), resample=Image.Resampling.LANCZOS, box=crop_box)
+
+
+class _InFlightEntry:
+    __slots__ = ("event", "value", "error")
+
+    def __init__(self):
+        self.event = threading.Event()
+        self.value = None
+        self.error = None
+
+
+class _BoundedSingleFlightCache:
+    """Thread-safe bounded LRU cache with single-flight deduplication."""
+
+    def __init__(self, max_entries: int):
+        if max_entries < 1:
+            raise ValueError(f"max_entries must be >= 1, got {max_entries}")
+        self._max_entries = max_entries
+        self._lock = threading.Lock()
+        self._entries: OrderedDict = OrderedDict()
+        self._in_flight: dict = {}
+        self.hits = 0
+        self.misses = 0
+
+    def get_or_compute(self, key, compute_fn):
+        with self._lock:
+            if key in self._entries:
+                self._entries.move_to_end(key)
+                self.hits += 1
+                return self._entries[key]
+            inflight = self._in_flight.get(key)
+            if inflight is None:
+                inflight = _InFlightEntry()
+                self._in_flight[key] = inflight
+                self.misses += 1
+                owner = True
+            else:
+                owner = False
+
+        if not owner:
+            inflight.event.wait()
+            if inflight.error is not None:
+                raise inflight.error
+            with self._lock:
+                self.hits += 1
+            return inflight.value
+
+        try:
+            value = compute_fn()
+        except BaseException as exc:
+            inflight.error = exc
+            with self._lock:
+                self._in_flight.pop(key, None)
+            inflight.event.set()
+            raise
+
+        inflight.value = value
+        with self._lock:
+            self._in_flight.pop(key, None)
+            self._entries[key] = value
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+        inflight.event.set()
+        return value
+
+
+class MacroWindowCache:
+    """Thread-safe bounded cache for source PIL frames and resized macro windows."""
+
+    def __init__(self, max_entries: int = 1):
+        self._source_pil_cache = _BoundedSingleFlightCache(max_entries=max_entries)
+        self._window_cache = _BoundedSingleFlightCache(max_entries=max_entries)
+
+    @property
+    def source_hits(self) -> int:
+        return self._source_pil_cache.hits
+
+    @property
+    def source_misses(self) -> int:
+        return self._source_pil_cache.misses
+
+    @property
+    def window_hits(self) -> int:
+        return self._window_cache.hits
+
+    @property
+    def window_misses(self) -> int:
+        return self._window_cache.misses
+
+    def get_source_pil(self, cid: str, frame_idx: int, clip_arr: np.ndarray) -> Image.Image:
+        return self._source_pil_cache.get_or_compute(
+            (cid, frame_idx),
+            lambda: Image.fromarray(clip_arr[frame_idx], mode="RGB"),
+        )
+
+    def get_macro_window(
+        self,
+        cid: str,
+        frame_idx: int,
+        clip_arr: np.ndarray,
+        zoom: float,
+        fx: float,
+        fy: float,
+    ) -> Image.Image:
+        sh, sw = clip_arr.shape[1], clip_arr.shape[2]
+        crop_box = compute_macro_crop_box(sw, sh, zoom, fx, fy)
+        return self._window_cache.get_or_compute(
+            (cid, frame_idx, crop_box),
+            lambda: render_macro_window(
+                self.get_source_pil(cid, frame_idx, clip_arr),
+                zoom,
+                fx,
+                fy,
+                crop_box=crop_box,
+            ),
+        )
+
+
+_RENDER_TLS = threading.local()
 
 def render_opaque_title_wipe(text: str, local_t: float, font=None) -> Image.Image:
     """
@@ -1022,7 +1162,12 @@ def build_export_ffmpeg_cmd(master_wav=None, out_mp4=None, drive_mp4=None):
         str(drive_mp4),
     ]
 
-def render_frame_bytes(fi: int, clips: dict, wipes: list) -> bytes:
+def render_frame_bytes(
+    fi: int,
+    clips: dict,
+    wipes: list,
+    frame_cache: MacroWindowCache | None = None,
+) -> bytes:
     t = fi / FPS
 
     wipe_hit = None
@@ -1041,7 +1186,8 @@ def render_frame_bytes(fi: int, clips: dict, wipes: list) -> bytes:
         else:
             canvas = render_porcelain_bg(t, sweep_boost=0.0, border_only=True)
         cid, frac = get_clip_frac(min(t, 31.249))
-        src = sample_clip(clips[cid], frac)
+        clip_arr = clips[cid]
+        frame_idx = sample_clip_index(clip_arr, frac)
 
         # Mathematically exact zero-clipping camera choreography!
         # Macro typing: zoom=1.245, fx=0.598 -> x0=252px (EXACT sidebar divider!) to x1=1280px (right edge!)
@@ -1098,7 +1244,11 @@ def render_frame_bytes(fi: int, clips: dict, wipes: list) -> bytes:
                 zoom = 1.00 + 0.025 * p
                 fx, fy = 0.50, 0.50
 
-        win_img = render_macro_window(src, zoom, fx, fy)
+        active_cache = frame_cache if frame_cache is not None else getattr(_RENDER_TLS, "frame_cache", None)
+        if active_cache is not None:
+            win_img = active_cache.get_macro_window(cid, frame_idx, clip_arr, zoom, fx, fy)
+        else:
+            win_img = render_macro_window(clip_arr[frame_idx], zoom, fx, fy)
         if t >= 31.25:
             # Tighter opacity curve so live UI stays visible until 31.70s (protects G03 <= 15%!)
             p_sil = ease_in_out_cubic((t - 31.25) / 0.50)
@@ -1219,6 +1369,16 @@ def render_frames_to_process(
     writer_thread = threading.Thread(target=_write_stdin, name="ffmpeg-stdin-writer", daemon=True)
     writer_thread.start()
 
+    frame_cache = MacroWindowCache(max_entries=max(2, min(workers * 2, 16)))
+
+    def _render_with_cache(fi: int) -> bytes:
+        prev_cache = getattr(_RENDER_TLS, "frame_cache", None)
+        _RENDER_TLS.frame_cache = frame_cache
+        try:
+            return render_frame_bytes(fi, clips, wipes)
+        finally:
+            _RENDER_TLS.frame_cache = prev_cache
+
     render_error = None
     in_flight = deque()
     frame_iter = iter(frame_indices)
@@ -1278,7 +1438,7 @@ def render_frames_to_process(
                 _pop_and_enqueue_one()
             if stop_event.is_set():
                 break
-            in_flight.append((next_fi, executor.submit(render_frame_bytes, next_fi, clips, wipes)))
+            in_flight.append((next_fi, executor.submit(_render_with_cache, next_fi)))
 
         _drain_in_flight()
         if lazy_manager is not None and active_cid is not None:
