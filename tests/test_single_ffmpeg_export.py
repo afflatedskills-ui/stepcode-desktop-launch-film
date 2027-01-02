@@ -138,11 +138,10 @@ def test_main_spawns_single_export_ffmpeg_and_no_drive_reencode(
     assert fake_proc.stdin.closed is True
     assert fake_proc.stdin.bytes_written == 3 * v12.W * v12.H * 3
 
-    # Ensure no subprocess.run call transcodes OUT_MP4 into DRIVE_MP4
+    # Ensure no subprocess.run call transcodes OUT_MP4 into DRIVE_MP4 or extracts thumbnails
     for cmd in run_calls:
         assert str(drive_mp4) not in cmd
-    # Only the 12 contact sheet thumbnail extractions run via subprocess.run
-    assert len(run_calls) == 12
+    assert len(run_calls) == 0
     assert contact_png.exists()
 
     stdout = capsys.readouterr().out

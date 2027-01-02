@@ -6,10 +6,68 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { pathToFileURL, fileURLToPath } from "node:url";
 
 const NEW_CHAT_URL = "https://aistudio.google.com/prompts/new_chat";
 const NEW_CHAT_RE = /\/prompts\/new_chat(?:[?#]|$)/;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export function buildPollExpression(includeLogFields = false) {
+  const logFieldsCode = includeLogFields
+    ? `
+      const agCount = ((document.body?.textContent || "").match(/\\bAgentic\\b/g) || []).length;
+      const head = txt.slice(0, 120).replace(/\\n/g, " | ");
+      return { running, turnsCount: turns.length, txtLen: txt.length, agCount, head };`
+    : `
+      return { running, turnsCount: turns.length, txtLen: txt.length };`;
+  return `(() => {
+      const running = [...document.querySelectorAll("button")].some(b => (/stop/i.test(b.textContent || "") || /stop/i.test(b.getAttribute("aria-label") || "")) && b.getBoundingClientRect().width > 0);
+      const turns = [...document.querySelectorAll("ms-chat-turn")];
+      const modelTurns = turns.filter(t => t.querySelector("[data-turn-role='Model']") || /model/i.test(t.getAttribute("data-turn-role") || "") || /^more_vert\\s*Model/i.test((t.textContent || "").trim()));
+      const last = modelTurns[modelTurns.length - 1] || turns[turns.length - 1];
+      const txt = last ? (last.textContent || "") : "";${logFieldsCode}
+    })()`;
+}
+
+export function buildFinalFetchExpression() {
+  return `(() => {
+      const running = [...document.querySelectorAll("button")].some(b => (/stop/i.test(b.innerText || "") || /stop/i.test(b.getAttribute("aria-label") || "")) && b.getBoundingClientRect().width > 0);
+      const turns = [...document.querySelectorAll("ms-chat-turn")];
+      const modelTurns = turns.filter(t => t.querySelector("[data-turn-role='Model']") || /model/i.test(t.getAttribute("data-turn-role") || "") || /^more_vert\\s*Model/i.test((t.innerText || "").trim()));
+      const last = modelTurns[modelTurns.length - 1] || turns[turns.length - 1];
+      const txt = last ? (last.innerText || "") : "";
+      const agCount = ((document.body?.innerText || "").match(/\\bAgentic\\b/g) || []).length;
+      return { running, url: location.href, agCount, turnsCount: turns.length, txtLen: txt.length, head: txt.slice(0, 120).replace(/\\n/g, " | "), txt };
+    })()`;
+}
+
+export async function pollForCompletion({
+  ev,
+  sleepFn = sleep,
+  log = console.log,
+  maxIterations = 140,
+  pollIntervalMs = 3000,
+  settleDelayMs = 3500,
+}) {
+  let finalData = null;
+  for (let i = 0; i < maxIterations; i++) {
+    await sleepFn(pollIntervalMs);
+    const isLogTick = i % 5 === 0;
+    const st = await ev(buildPollExpression(isLogTick));
+    if (isLogTick) {
+      log(`[JUDGE] t=${(i + 1) * 3}s running=${st.running} turns=${st.turnsCount} ag=${st.agCount} len=${st.txtLen} head="${st.head}"`);
+    }
+    if (!st.running && st.turnsCount >= 2 && st.txtLen > 500) {
+      await sleepFn(settleDelayMs);
+      const finalCandidate = await ev(buildFinalFetchExpression());
+      if (!finalCandidate.running && finalCandidate.turnsCount >= 2 && finalCandidate.txt.length > 500) {
+        finalData = finalCandidate;
+        break;
+      }
+    }
+  }
+  return finalData;
+}
 
 function delay(ms, signal) {
   return new Promise((resolve, reject) => {
@@ -566,18 +624,11 @@ export async function runJudge({
     let finalData = null;
 
     while (Date.now() <= pollDeadline) {
-      const st = await ev(`(() => {
-        const running = [...document.querySelectorAll("button")].some(b => /stop/i.test(b.innerText || b.getAttribute("aria-label") || "") && b.getBoundingClientRect().width > 0);
-        const turns = [...document.querySelectorAll("ms-chat-turn")];
-        const modelTurns = turns.filter(t => t.querySelector("[data-turn-role='Model']") || /model/i.test(t.getAttribute("data-turn-role") || "") || /^more_vert\\s*Model/i.test(t.innerText.trim()));
-        const last = modelTurns[modelTurns.length - 1] || turns[turns.length - 1];
-        const txt = last ? last.innerText : "";
-        const agCount = (document.body.innerText.match(/\\bAgentic\\b/g) || []).length;
-        return { running, url: location.href, agCount, turnsCount: turns.length, txtLen: txt.length, head: txt.slice(0, 120).replace(/\\n/g, " | "), txt };
-      })()`);
-
       const now = Date.now();
-      if (now >= nextLogAt) {
+      const shouldLog = now >= nextLogAt;
+      const st = await ev(buildPollExpression(shouldLog));
+
+      if (shouldLog) {
         const elapsedSec = Math.max(0, Math.round((now - pollStart) / 1000));
         logger.log(
           `[JUDGE] t=${elapsedSec}s running=${st.running} turns=${st.turnsCount} ag=${st.agCount} len=${st.txtLen} head="${st.head}"`
@@ -588,42 +639,45 @@ export async function runJudge({
       }
 
       if (!st.running && st.turnsCount >= 2 && st.txtLen > 500) {
-        if (NEW_CHAT_RE.test(st.url)) {
-          if (latestNavigatedUrl && !NEW_CHAT_RE.test(latestNavigatedUrl)) {
-            st.url = await ev(`location.href`);
-          } else {
-            const navAbort = new AbortController();
-            const navEventPromise = waitForEvent(ws, "Page.navigatedWithinDocument", cfg.urlSettleMs, {
-              predicate: (params) => Boolean(params?.url) && !NEW_CHAT_RE.test(params.url),
-              signal: navAbort.signal,
-            }).then((params) => params.url);
-            const urlPollPromise = waitForCondition(
-              async () => {
-                const href = await ev(`location.href`);
-                return href && !NEW_CHAT_RE.test(href) ? href : null;
-              },
-              {
-                timeoutMs: cfg.urlSettleMs,
-                initialDelayMs: 50,
-                maxDelayMs: 250,
+        const finalCandidate = await ev(buildFinalFetchExpression());
+        if (!finalCandidate.running && finalCandidate.turnsCount >= 2 && finalCandidate.txt.length > 500) {
+          if (NEW_CHAT_RE.test(finalCandidate.url)) {
+            if (latestNavigatedUrl && !NEW_CHAT_RE.test(latestNavigatedUrl)) {
+              finalCandidate.url = await ev(`location.href`);
+            } else {
+              const navAbort = new AbortController();
+              const navEventPromise = waitForEvent(ws, "Page.navigatedWithinDocument", cfg.urlSettleMs, {
+                predicate: (params) => Boolean(params?.url) && !NEW_CHAT_RE.test(params.url),
                 signal: navAbort.signal,
-                label: "prompt URL navigation",
+              }).then((params) => params.url);
+              const urlPollPromise = waitForCondition(
+                async () => {
+                  const href = await ev(`location.href`);
+                  return href && !NEW_CHAT_RE.test(href) ? href : null;
+                },
+                {
+                  timeoutMs: cfg.urlSettleMs,
+                  initialDelayMs: 50,
+                  maxDelayMs: 250,
+                  signal: navAbort.signal,
+                  label: "prompt URL navigation",
+                }
+              );
+              navEventPromise.catch(() => {});
+              urlPollPromise.catch(() => {});
+              try {
+                const settledUrl = await Promise.race([navEventPromise, urlPollPromise]);
+                finalCandidate.url = settledUrl || (await ev(`location.href`));
+              } catch {
+                finalCandidate.url = await ev(`location.href`);
+              } finally {
+                navAbort.abort();
               }
-            );
-            navEventPromise.catch(() => {});
-            urlPollPromise.catch(() => {});
-            try {
-              const settledUrl = await Promise.race([navEventPromise, urlPollPromise]);
-              st.url = settledUrl || (await ev(`location.href`));
-            } catch {
-              st.url = await ev(`location.href`);
-            } finally {
-              navAbort.abort();
             }
           }
+          finalData = finalCandidate;
+          break;
         }
-        finalData = st;
-        break;
       }
 
       const remainingMs = pollDeadline - Date.now();

@@ -197,6 +197,9 @@ function createMockDomEnv({
     const el = {
       tagName: tag.toUpperCase(),
       innerText,
+      get textContent() {
+        return this.innerText;
+      },
       disabled,
       value: "",
       _attrs: { ...attrs },
@@ -351,6 +354,9 @@ function createMockDomEnv({
         const parts = ["Gemini 4 Neon"];
         if (state.agenticSaved) parts.push("Agentic");
         return parts.join(" ");
+      },
+      get textContent() {
+        return this.innerText;
       },
     },
     querySelector(sel) {
