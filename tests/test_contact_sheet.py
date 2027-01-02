@@ -121,6 +121,9 @@ class _CountingSink:
         self.frames += 1
         return len(data)
 
+    def flush(self):
+        pass
+
     def close(self):
         self.closed = True
 

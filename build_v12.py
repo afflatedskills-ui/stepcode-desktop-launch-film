@@ -13,10 +13,16 @@ Fixes all 3 surgical micro-items from v11's Gemini 4 Neon Extra High Agentic Jud
     wide/split scenes (Live Diffs, Scheduled Tasks, Live Site Preview) stay 1.00x-1.03x full-frame so zero
     tooltips, sidebar labels, or buttons ever clip!
 """
+import gc
 import math
 import os
+import queue
 import subprocess
+import threading
 import wave
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -81,6 +87,65 @@ F_DISC = ImageFont.truetype(FONT_MED, 26)
 F_OUTRO_TITLE = ImageFont.truetype(FONT_BOLD, 78)
 F_OUTRO_URL = ImageFont.truetype(FONT_MED, 38)
 
+_THREAD_LOCAL = threading.local()
+
+def _get_thread_fonts():
+    fonts = getattr(_THREAD_LOCAL, "fonts", None)
+    if fonts is None:
+        fonts = {
+            "hero_wipe": ImageFont.truetype(FONT_BOLD, 108),
+            "offer_kick": ImageFont.truetype(FONT_BOLD, 28),
+            "offer_big": ImageFont.truetype(FONT_BOLD, 120),
+            "disc": ImageFont.truetype(FONT_MED, 26),
+            "outro_title": ImageFont.truetype(FONT_BOLD, 78),
+            "outro_url": ImageFont.truetype(FONT_MED, 38),
+        }
+        _THREAD_LOCAL.fonts = fonts
+    return fonts
+
+def get_render_workers() -> int:
+    raw = os.environ.get("RENDER_WORKERS")
+    if raw is None or raw.strip() == "":
+        return max(1, min(os.cpu_count() or 1, 8))
+    workers = int(raw)
+    if workers < 1:
+        raise ValueError(f"RENDER_WORKERS must be >= 1, got {workers}")
+    return workers
+
+CLIP_ORDER = ("s1", "s2", "s3", "s4_tog", "s4_trig", "s5_build", "s5_prev")
+FOLEY_MAX_FPS = 30
+
+@dataclass(frozen=True)
+class ClipSpec:
+    cid: str
+    path: Path
+    max_fps: int | None = None
+
+def get_clip_specs() -> dict[str, ClipSpec]:
+    return {
+        "s1": ClipSpec("s1", CAP_V7 / "s1_agent.mp4", max_fps=FPS),
+        "s2": ClipSpec("s2", CAP_V8 / "s2_diffs_v8.mp4", max_fps=FPS),
+        "s3": ClipSpec("s3", CAP_V7 / "s3_parallel.mp4", max_fps=FPS),
+        "s4_tog": ClipSpec("s4_tog", CAP_V10 / "s4_sched_toggle.mp4", max_fps=FPS),
+        "s4_trig": ClipSpec("s4_trig", CAP_V10 / "s4_sched_trigger.mp4", max_fps=15),
+        "s5_build": ClipSpec("s5_build", CAP_V10 / "s5_site_full_build.mp4", max_fps=12),
+        "s5_prev": ClipSpec("s5_prev", CAP_V10 / "s5_site_preview_live.mp4", max_fps=FPS),
+    }
+
+def get_clip_prefetch() -> bool:
+    raw = os.environ.get("CLIP_PREFETCH")
+    if raw is None or raw.strip() == "":
+        return False
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"CLIP_PREFETCH must be a boolean (0/1/true/false), got {raw!r}")
+
+class _ClipLoadCancelled(Exception):
+    pass
+
 def ease_out_cubic(x):
     x = max(0.0, min(1.0, x))
     return 1.0 - (1.0 - x) ** 3
@@ -93,16 +158,255 @@ def ease_out_expo(x):
     x = max(0.0, min(1.0, x))
     return 1.0 if x >= 1.0 else 1.0 - (2.0 ** (-10.0 * x))
 
-def load_clip_frames(mp4_path: Path, target_w=1280, target_h=752, max_fps=None):
-    vf = f"fps={max_fps}" if max_fps else None
+def load_clip_frames(mp4_path: Path, target_w=1280, target_h=752, max_fps=None, *, cancel_event=None, _on_proc=None):
+    vf = f"fps=fps=min(source_fps\\,{max_fps})" if max_fps else None
     cmd = [FFMPEG, "-v", "error", "-i", str(mp4_path)]
     if vf:
         cmd += ["-vf", vf]
     cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
-    raw = subprocess.check_output(cmd)
     fsz = target_w * target_h * 3
-    n = len(raw) // fsz
-    return np.frombuffer(raw[:n * fsz], dtype=np.uint8).reshape((n, target_h, target_w, 3))
+
+    if cancel_event is None and _on_proc is None:
+        raw = subprocess.check_output(cmd)
+        n = len(raw) // fsz
+        return np.frombuffer(raw, dtype=np.uint8, count=n * fsz).reshape((n, target_h, target_w, 3))
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise _ClipLoadCancelled()
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    if _on_proc is not None:
+        _on_proc(proc, True)
+    buf = bytearray()
+    try:
+        assert proc.stdout is not None
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _ClipLoadCancelled()
+            chunk = proc.stdout.read(1 << 20)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        rc = proc.wait()
+        if cancel_event is not None and cancel_event.is_set():
+            raise _ClipLoadCancelled()
+        if rc != 0:
+            raise subprocess.CalledProcessError(rc, cmd)
+    except BaseException:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+        raise
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+        if _on_proc is not None:
+            _on_proc(proc, False)
+
+    n = len(buf) // fsz
+    return np.frombuffer(buf, dtype=np.uint8, count=n * fsz).reshape((n, target_h, target_w, 3))
+
+_DEFAULT_LOAD_CLIP_FRAMES = load_clip_frames
+
+class LazyClipManager:
+    """Monotonic on-demand clip loader with immediate eviction and optional 1-clip prefetch."""
+
+    def __init__(self, specs=None, *, order=CLIP_ORDER, prefetch=False, loader=None):
+        self._specs = dict(specs) if specs is not None else get_clip_specs()
+        self._order = tuple(order)
+        self._order_index = {cid: idx for idx, cid in enumerate(self._order)}
+        self._prefetch = bool(prefetch)
+        self._loader = loader
+        self._lock = threading.RLock()
+        self._active_cid: str | None = None
+        self._active_frames: np.ndarray | None = None
+        self._highest_index = -1
+        self._prefetch_executor = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="clip-prefetch")
+            if self._prefetch
+            else None
+        )
+        self._prefetch_cid: str | None = None
+        self._prefetch_future = None
+        self._cancel_event = threading.Event()
+        self._proc_lock = threading.Lock()
+        self._active_procs: set[subprocess.Popen] = set()
+        self._closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    @property
+    def active_clip_id(self) -> str | None:
+        with self._lock:
+            return self._active_cid
+
+    @property
+    def resident_clip_ids(self) -> tuple[str, ...]:
+        with self._lock:
+            ids = []
+            if self._active_cid is not None and self._active_frames is not None:
+                ids.append(self._active_cid)
+            if self._prefetch_cid is not None and self._prefetch_future is not None:
+                ids.append(self._prefetch_cid)
+            return tuple(ids)
+
+    def _on_proc(self, proc, started: bool):
+        with self._proc_lock:
+            if started:
+                self._active_procs.add(proc)
+            else:
+                self._active_procs.discard(proc)
+
+    def _decode_clip(self, cid: str, *, cancellable: bool = False) -> np.ndarray:
+        spec = self._specs[cid]
+        loader_fn = self._loader if self._loader is not None else load_clip_frames
+        if cancellable and loader_fn is _DEFAULT_LOAD_CLIP_FRAMES:
+            return loader_fn(
+                spec.path,
+                max_fps=spec.max_fps,
+                cancel_event=self._cancel_event,
+                _on_proc=self._on_proc,
+            )
+        if cancellable and self._cancel_event.is_set():
+            raise _ClipLoadCancelled()
+        return loader_fn(spec.path, max_fps=spec.max_fps)
+
+    def _schedule_prefetch_locked(self, current_idx: int):
+        if not self._prefetch or self._closed or self._prefetch_executor is None:
+            return
+        next_idx = current_idx + 1
+        while next_idx < len(self._order):
+            next_cid = self._order[next_idx]
+            if next_cid in self._specs:
+                self._prefetch_cid = next_cid
+                self._prefetch_future = self._prefetch_executor.submit(
+                    self._decode_clip, next_cid, cancellable=True
+                )
+                return
+            next_idx += 1
+
+    def get(self, cid: str) -> np.ndarray:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("LazyClipManager is closed")
+            if cid == self._active_cid and self._active_frames is not None:
+                return self._active_frames
+            if cid not in self._specs:
+                raise KeyError(f"Unknown clip ID: {cid!r}")
+            idx = self._order_index.get(cid)
+            if idx is None:
+                raise KeyError(f"Clip ID {cid!r} not in monotonic order {self._order}")
+            if idx < self._highest_index:
+                raise ValueError(
+                    f"Non-monotonic clip access: requested {cid!r} (index {idx}) "
+                    f"after index {self._highest_index}"
+                )
+
+            # Evict prior active clip before acquiring or decoding the next clip
+            if self._active_frames is not None:
+                self._active_frames = None
+                self._active_cid = None
+                gc.collect()
+
+            prefetched_fut = None
+            stale_fut = None
+            if self._prefetch_future is not None:
+                if self._prefetch_cid == cid:
+                    prefetched_fut = self._prefetch_future
+                else:
+                    stale_fut = self._prefetch_future
+                self._prefetch_future = None
+                self._prefetch_cid = None
+
+        if stale_fut is not None:
+            stale_fut.cancel()
+            try:
+                stale_fut.result()
+            except Exception:
+                pass
+            del stale_fut
+            gc.collect()
+
+        if prefetched_fut is not None:
+            frames = prefetched_fut.result()
+        else:
+            frames = self._decode_clip(cid, cancellable=False)
+
+        with self._lock:
+            if self._closed:
+                del frames
+                gc.collect()
+                raise RuntimeError("LazyClipManager was closed during clip load")
+            self._active_cid = cid
+            self._active_frames = frames
+            self._highest_index = idx
+            self._schedule_prefetch_locked(idx)
+            return self._active_frames
+
+    def __getitem__(self, cid: str) -> np.ndarray:
+        return self.get(cid)
+
+    def release_active(self) -> None:
+        with self._lock:
+            if self._active_frames is not None or self._active_cid is not None:
+                self._active_frames = None
+                self._active_cid = None
+                gc.collect()
+
+    def _terminate_active_procs(self) -> None:
+        with self._proc_lock:
+            procs = list(self._active_procs)
+        for proc in procs:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._cancel_event.set()
+            fut = self._prefetch_future
+            self._prefetch_future = None
+            self._prefetch_cid = None
+            executor = self._prefetch_executor
+            self._prefetch_executor = None
+
+        self._terminate_active_procs()
+        if fut is not None:
+            fut.cancel()
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+
+        with self._lock:
+            self._active_frames = None
+            self._active_cid = None
+        gc.collect()
 
 def sample_clip(arr, frac):
     frac = max(0.0, min(0.999, frac))
@@ -154,13 +458,16 @@ def get_clip_frac(t: float):
         lt = t - 27.50  # 0.00 .. 3.75s
         return "s5_prev", 0.02 + (min(lt, 3.75) / 3.75) * 0.95
 
-def detect_visual_foley(clips):
+def detect_visual_foley(clips=None):
+    if clips is None:
+        clips = get_clip_specs()
+
     keystrokes = []
     enter_thocks = []
     ui_clicks = []
     toggle_snaps = []
 
-    def scan_box_diffs(t0, t1, y0, y1, x0, x1, thresh, min_gap=0.055):
+    def scan_box_diffs(frames, expected_cid, t0, t1, y0, y1, x0, x1, thresh, min_gap=0.055):
         hits = []
         prev = None
         last_t = -99.0
@@ -168,7 +475,9 @@ def detect_visual_foley(clips):
         t = t0
         while t <= t1:
             cid, frac = get_clip_frac(t)
-            fr = sample_clip(clips[cid], frac)[y0:y1, x0:x1].astype(np.float32)
+            if cid != expected_cid:
+                raise ValueError(f"Expected clip {expected_cid!r} at t={t:.4f}, got {cid!r}")
+            fr = sample_clip(frames, frac)[y0:y1, x0:x1].astype(np.float32)
             if prev is not None:
                 diff = float(np.mean(np.abs(fr - prev)))
                 if diff >= thresh and (t - last_t) >= min_gap:
@@ -178,26 +487,65 @@ def detect_visual_foley(clips):
             t += step
         return hits
 
-    for (a, b, th) in [(0.15, 1.32, 0.14), (12.80, 13.75, 0.14), (14.70, 16.05, 0.14), (24.30, 25.80, 0.12)]:
-        ks = scan_box_diffs(a, b, 400, 490, 320, 960, thresh=th, min_gap=0.055)
+    def _run_on_clip(cid: str, fn):
+        entry = clips[cid]
+        if isinstance(entry, np.ndarray):
+            fn(entry)
+            return
+        if isinstance(entry, ClipSpec):
+            foley_fps = min(FOLEY_MAX_FPS, entry.max_fps) if entry.max_fps else FOLEY_MAX_FPS
+            frames = load_clip_frames(entry.path, max_fps=foley_fps)
+        else:
+            frames = load_clip_frames(Path(entry), max_fps=FOLEY_MAX_FPS)
+        try:
+            fn(frames)
+        finally:
+            del frames
+            gc.collect()
+
+    def _scan_keystrokes(frames, cid, a, b, th):
+        ks = scan_box_diffs(frames, cid, a, b, 400, 490, 320, 960, thresh=th, min_gap=0.055)
         for t_k, _ in ks:
             keystrokes.append(t_k)
         if ks:
             enter_thocks.append(min(b + 0.04, ks[-1][0] + 0.05))
 
-    s2_exp = scan_box_diffs(6.85, 8.20, 120, 650, 760, 1260, thresh=1.2, min_gap=0.8)
-    if s2_exp:
-        ui_clicks.append(("s2_expand_diff", s2_exp[0][0]))
-    s3_new = scan_box_diffs(13.90, 14.90, 100, 500, 260, 1100, thresh=2.5, min_gap=0.8)
-    if s3_new:
-        ui_clicks.append(("s3_new_conv", s3_new[0][0]))
-    s5_tab = scan_box_diffs(27.65, 30.20, 500, 700, 820, 1240, thresh=1.2, min_gap=0.65)
-    for idx, (tc, _) in enumerate(s5_tab[:2]):
-        ui_clicks.append((f"s5_preview_click_{idx+1}", tc))
+    # Process only the 6 clips with foley windows in timeline order (skip s4_trig)
+    _run_on_clip("s1", lambda frames: _scan_keystrokes(frames, "s1", 0.15, 1.32, 0.14))
 
-    s4_tog = scan_box_diffs(18.85, 20.85, 245, 295, 1170, 1235, thresh=3.0, min_gap=0.45)
-    for idx, (tt, _) in enumerate(s4_tog[:2]):
-        toggle_snaps.append((f"s4_physical_toggle_{idx+1}", tt))
+    def _scan_s2(frames):
+        s2_exp = scan_box_diffs(frames, "s2", 6.85, 8.20, 120, 650, 760, 1260, thresh=1.2, min_gap=0.8)
+        if s2_exp:
+            ui_clicks.append(("s2_expand_diff", s2_exp[0][0]))
+
+    _run_on_clip("s2", _scan_s2)
+
+    def _scan_s3(frames):
+        _scan_keystrokes(frames, "s3", 12.80, 13.75, 0.14)
+        s3_new = scan_box_diffs(frames, "s3", 13.90, 14.90, 100, 500, 260, 1100, thresh=2.5, min_gap=0.8)
+        if s3_new:
+            ui_clicks.append(("s3_new_conv", s3_new[0][0]))
+        _scan_keystrokes(frames, "s3", 14.70, 16.05, 0.14)
+
+    _run_on_clip("s3", _scan_s3)
+
+    def _scan_s4_tog(frames):
+        s4_tog = scan_box_diffs(frames, "s4_tog", 18.85, 20.85, 245, 295, 1170, 1235, thresh=3.0, min_gap=0.45)
+        for idx, (tt, _) in enumerate(s4_tog[:2]):
+            toggle_snaps.append((f"s4_physical_toggle_{idx+1}", tt))
+
+    _run_on_clip("s4_tog", _scan_s4_tog)
+
+    # s4_trig has zero foley scan windows — intentionally skipped
+
+    _run_on_clip("s5_build", lambda frames: _scan_keystrokes(frames, "s5_build", 24.30, 25.80, 0.12))
+
+    def _scan_s5_prev(frames):
+        s5_tab = scan_box_diffs(frames, "s5_prev", 27.65, 30.20, 500, 700, 820, 1240, thresh=1.2, min_gap=0.65)
+        for idx, (tc, _) in enumerate(s5_tab[:2]):
+            ui_clicks.append((f"s5_preview_click_{idx+1}", tc))
+
+    _run_on_clip("s5_prev", _scan_s5_prev)
 
     print(f"[V12 FOLEY] Keystrokes: {len(keystrokes)} (first={round(keystrokes[0],3) if keystrokes else None})")
     print(f"[V12 FOLEY] Enter thocks: {[round(x,3) for x in enter_thocks]}")
@@ -474,8 +822,14 @@ def render_porcelain_base(t: float) -> np.ndarray:
     img[:, :, 2] += g1 * np.float32(13.0) + g2 * np.float32(11.0)
     return img
 
+_BORDER_TLS = threading.local()
+
 def render_porcelain_bg(t: float, sweep_boost: float = 0.0, border_only: bool = False) -> Image.Image:
     if border_only:
+        border_buf = getattr(_BORDER_TLS, "buf", None)
+        if border_buf is None:
+            border_buf = _BORDER_BUF.copy()
+            _BORDER_TLS.buf = border_buf
         gx1, gy1, gx2, gy2 = _lobe_vectors(t)
         for ys_sl, xs_sl in _BORDER_STRIPS:
             g1 = gy1[ys_sl, None] * gx1[None, xs_sl]
@@ -487,8 +841,8 @@ def render_porcelain_bg(t: float, sweep_boost: float = 0.0, border_only: bool = 
             if sweep_boost > 0.0:
                 _add_porcelain_sweep(strip, t, sweep_boost, ys_sl, xs_sl)
             np.clip(strip, 0, 255, out=strip)
-            _BORDER_BUF[ys_sl, xs_sl] = strip.astype(np.uint8)
-        return Image.fromarray(_BORDER_BUF, mode="RGB")
+            border_buf[ys_sl, xs_sl] = strip.astype(np.uint8)
+        return Image.fromarray(border_buf, mode="RGB")
 
     img = render_porcelain_base(t)
     if sweep_boost > 0.0:
@@ -504,23 +858,24 @@ def render_macro_window(frame_np: np.ndarray, zoom: float, fx: float, fy: float)
     pil = Image.fromarray(frame_np, mode="RGB")
     return pil.crop((x0, y0, x0 + cw, y0 + ch)).resize((WIN_W, WIN_H), Image.Resampling.LANCZOS)
 
-def render_opaque_title_wipe(text: str, local_t: float) -> Image.Image:
+def render_opaque_title_wipe(text: str, local_t: float, font=None) -> Image.Image:
     """
     100% SOLID OPAQUE #F8FAFC porcelain full-frame kinetic title wipe (0.250s / 15 frames).
     - True kinetic spring upward settle (y_off: +34px -> 0px) + smooth horizontal blue accent rule draw-in!
     - Bar y-position uses exact glyph bottom (ty + bb[3] + 26px) -> ZERO underline collision with letters!
     """
+    hero_font = font if font is not None else _get_thread_fonts()["hero_wipe"]
     canvas = Image.new("RGB", (W, H), (248, 250, 252))
     d = ImageDraw.Draw(canvas)
     p_move = ease_out_expo(min(1.0, local_t / 0.16))
     p_bar = ease_out_cubic(min(1.0, local_t / 0.22))
     y_off = int((1.0 - p_move) * 34)
-    bb = d.textbbox((0, 0), text, font=F_HERO_WIPE)
+    bb = d.textbbox((0, 0), text, font=hero_font)
     tw = bb[2] - bb[0]
     th = bb[3] - bb[1]
     tx = (W - tw) // 2 - bb[0]
     ty = (H - th) // 2 - bb[1] - 18 + y_off
-    d.text((tx, ty), text, font=F_HERO_WIPE, fill=(15, 23, 42))
+    d.text((tx, ty), text, font=hero_font, fill=(15, 23, 42))
     # Guaranteed +26px clean white space below actual glyph bottom (ty + bb[3])!
     bar_y = ty + bb[3] + 26
     bar_w = max(8, int(tw * 0.42 * p_bar))
@@ -571,18 +926,310 @@ def build_contact_sheet(
         sheet.save(output_path, optimize=True)
     return sheet
 
+def render_frame_bytes(fi: int, clips: dict, wipes: list) -> bytes:
+    t = fi / FPS
+
+    wipe_hit = None
+    for wa, wb, wtxt in wipes:
+        if wa <= t < wb:
+            wipe_hit = (wtxt, t - wa)
+            break
+
+    if wipe_hit is not None:
+        canvas = render_opaque_title_wipe(wipe_hit[0], wipe_hit[1])
+
+    elif t < 31.75:
+        if t >= 31.25:
+            base_bg = render_porcelain_base(t)
+            canvas = _bg_array_to_image(base_bg)
+        else:
+            canvas = render_porcelain_bg(t, sweep_boost=0.0, border_only=True)
+        cid, frac = get_clip_frac(min(t, 31.249))
+        src = sample_clip(clips[cid], frac)
+
+        # Mathematically exact zero-clipping camera choreography!
+        # Macro typing: zoom=1.245, fx=0.598 -> x0=252px (EXACT sidebar divider!) to x1=1280px (right edge!)
+        if t < 6.50:
+            lt = t
+            if lt < 1.10:
+                p = ease_out_cubic(lt / 1.10)
+                zoom = 1.245 + 0.015 * p
+                fx, fy = 0.598, 0.50
+            else:
+                p = ease_out_expo((lt - 1.10) / 1.90)
+                drift = (lt - 1.10) / 5.40
+                zoom = 1.260 - 0.240 * p - 0.020 * drift
+                fx = 0.598 - 0.098 * p
+                fy = 0.50
+        elif t < 12.50:
+            lt = max(0.0, t - 6.75)
+            # Full-frame 1.00x -> 1.025x continuous subtle push-in: ZERO sidebar crop, ZERO static tail!
+            p = lt / 5.75
+            zoom = 1.00 + 0.025 * p
+            fx, fy = 0.50, 0.50
+        elif t < 18.50:
+            lt = max(0.0, t - 12.75)
+            if lt < 0.85:
+                # Exact sidebar-divider lock (x0=252px) + fy=0.43 cleanly excludes bottom-right Windows toast!
+                zoom, fx, fy = 1.245, 0.598, 0.43
+            else:
+                p = ease_out_expo((lt - 0.85) / 1.85)
+                drift = (lt - 0.85) / 4.90
+                zoom = 1.245 - 0.225 * p - 0.020 * drift
+                fx = 0.598 - 0.098 * p
+                fy = 0.43 + 0.07 * p
+        elif t < 24.00:
+            lt = max(0.0, t - 18.75)
+            # Full-frame 1.00x -> 1.02x: hover tooltip 'Enable or pause "GitHub PR Summary"' 100% unclipped!
+            p = lt / 5.25
+            zoom = 1.00 + 0.020 * math.sin(p * math.pi)
+            fx, fy = 0.50, 0.50
+        else:
+            lt = max(0.0, t - 24.25)
+            if lt < 1.35:
+                # Exact sidebar-divider lock (x0=252px) + fy=0.59 cleanly frames gallery + Site composer (zero sliced top headline!)
+                p = ease_out_cubic(lt / 1.35)
+                zoom = 1.245 + 0.015 * p
+                fx, fy = 0.598, 0.59
+            elif lt < 3.25:
+                p = ease_out_expo((lt - 1.35) / 1.90)
+                zoom = 1.260 - 0.260 * p
+                fx = 0.598 - 0.098 * p
+                fy = 0.59 - 0.09 * p
+            else:
+                # Full-frame 1.00x -> 1.025x on live published site preview: zero sidebar or button clipping!
+                p = min(1.0, (lt - 3.25) / 3.75)
+                zoom = 1.00 + 0.025 * p
+                fx, fy = 0.50, 0.50
+
+        win_img = render_macro_window(src, zoom, fx, fy)
+        if t >= 31.25:
+            # Tighter opacity curve so live UI stays visible until 31.70s (protects G03 <= 15%!)
+            p_sil = ease_in_out_cubic((t - 31.25) / 0.50)
+            _add_porcelain_sweep(base_bg, t, sweep_boost=1.0)
+            fade_bg = _bg_array_to_image(base_bg)
+            canvas.paste(SHADOW_IMG, (WIN_X - SHADOW_PAD, WIN_Y - SHADOW_PAD), SHADOW_IMG)
+            canvas.paste(win_img, (WIN_X, WIN_Y), WIN_MASK)
+            canvas = Image.blend(canvas, fade_bg, p_sil ** 1.45)
+            d = ImageDraw.Draw(canvas)
+            rad = int(120 + p_sil * 420)
+            d.ellipse([W // 2 - rad, H // 2 - rad, W // 2 + rad, H // 2 + rad], outline=(0, 102, 255), width=max(1, int(4 * (1.0 - p_sil))))
+        else:
+            canvas.paste(SHADOW_IMG, (WIN_X - SHADOW_PAD, WIN_Y - SHADOW_PAD), SHADOW_IMG)
+            canvas.paste(win_img, (WIN_X, WIN_Y), WIN_MASK)
+            d = ImageDraw.Draw(canvas)
+            d.rounded_rectangle([WIN_X, WIN_Y, WIN_X + WIN_W - 1, WIN_Y + WIN_H - 1], radius=WIN_RADIUS, outline=(218, 224, 236), width=2)
+
+    elif t < 33.875:
+        lt = t - 31.75
+        fonts = _get_thread_fonts()
+        canvas = render_porcelain_bg(t, sweep_boost=1.0)
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        od.ellipse([W // 2 - 330, H // 2 - 330, W // 2 + 330, H // 2 + 330], fill=(0, 102, 255, 16), outline=(0, 102, 255, 58), width=3)
+        canvas.paste(ov, (0, 0), ov)
+        d = ImageDraw.Draw(canvas)
+        draw_centered(d, 355, "STEP CODE DESKTOP", fonts["offer_kick"], (0, 102, 255))
+        val = min(99, int(100 * ease_out_cubic(lt / 1.000))) if lt < 1.000 else 100
+        draw_centered(d, 415, f"{val}M FREE TOKENS", fonts["offer_big"], (15, 23, 42))
+        bar_w = int(280 * ease_out_cubic(min(1.0, lt / 0.50)))
+        d.rounded_rectangle([W // 2 - bar_w // 2, 578, W // 2 + bar_w // 2, 586], radius=4, fill=(0, 102, 255))
+        draw_centered(d, 954, "Desktop only · Claim & use by Dec 31, 2026 (23:59 UTC+8) · While supplies last", fonts["disc"], (15, 23, 42))
+
+    else:
+        lt = t - 33.875
+        fonts = _get_thread_fonts()
+        canvas = render_porcelain_bg(t, sweep_boost=0.8)
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        od.ellipse([W // 2 - 220, 320 - 220, W // 2 + 220, 320 + 220], fill=(0, 102, 255, 14))
+        canvas.paste(ov, (0, 0), ov)
+        d = ImageDraw.Draw(canvas)
+        draw_step_emblem(d, W // 2, 340, 1.35, lt * 3.0)
+        draw_centered(d, 468, "Step Code Desktop", fonts["outro_title"], (15, 23, 42))
+        draw_centered(d, 574, "platform.stepfun.ai/step-code", fonts["outro_url"], (0, 102, 255))
+        draw_centered(d, 954, "Unofficial Community Showcase · Not affiliated with StepFun", fonts["disc"], (15, 23, 42))
+
+    return canvas.tobytes()
+
+
+def get_frame_clip_id(fi: int, wipes: list) -> str | None:
+    t = fi / FPS
+    for wa, wb, _ in wipes:
+        if wa <= t < wb:
+            return None
+    if t >= 31.75:
+        return None
+    cid, _ = get_clip_frac(min(t, 31.249))
+    return cid
+
+
+def render_frames_to_process(
+    proc,
+    clips,
+    wipes,
+    workers=None,
+    frame_indices=None,
+    stamp_frame_slots=None,
+    thumbs=None,
+):
+    if workers is None:
+        workers = get_render_workers()
+    if frame_indices is None:
+        frame_indices = range(TOTAL_FRAMES)
+
+    lazy_manager = clips if isinstance(clips, LazyClipManager) else None
+    stderr_chunks = []
+
+    def _drain_stderr():
+        if proc.stderr is None:
+            return
+        try:
+            while True:
+                chunk = proc.stderr.read(65536)
+                if not chunk:
+                    break
+                stderr_chunks.append(chunk)
+        finally:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+
+    stderr_thread = threading.Thread(target=_drain_stderr, name="ffmpeg-stderr-drain", daemon=True)
+    stderr_thread.start()
+
+    max_in_flight = max(2, workers * 2)
+    frame_queue = queue.Queue(maxsize=max_in_flight)
+    stop_event = threading.Event()
+    writer_error = [None]
+
+    def _write_stdin():
+        try:
+            while True:
+                if stop_event.is_set():
+                    break
+                try:
+                    item = frame_queue.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                proc.stdin.write(item)
+            if not stop_event.is_set() and proc.stdin is not None:
+                proc.stdin.flush()
+        except BaseException as exc:
+            writer_error[0] = exc
+            stop_event.set()
+        finally:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+
+    writer_thread = threading.Thread(target=_write_stdin, name="ffmpeg-stdin-writer", daemon=True)
+    writer_thread.start()
+
+    render_error = None
+    in_flight = deque()
+    frame_iter = iter(frame_indices)
+    executor = ThreadPoolExecutor(max_workers=workers)
+
+    def _pop_and_enqueue_one():
+        fi, fut = in_flight.popleft()
+        frame_bytes = None
+        while not stop_event.is_set():
+            try:
+                frame_bytes = fut.result(timeout=0.05)
+                break
+            except TimeoutError:
+                continue
+        if stop_event.is_set():
+            fut.cancel()
+            return
+        while not stop_event.is_set():
+            try:
+                frame_queue.put(frame_bytes, timeout=0.05)
+                break
+            except queue.Full:
+                continue
+        if stop_event.is_set():
+            return
+        if stamp_frame_slots is not None and thumbs is not None:
+            slots = stamp_frame_slots.get(fi)
+            if slots is not None:
+                thumb = capture_contact_thumbnail(Image.frombytes("RGB", (W, H), frame_bytes))
+                for slot_idx in slots:
+                    thumbs[slot_idx] = thumb
+        if fi % 360 == 0:
+            print(f"[RENDER v12] {fi}/{TOTAL_FRAMES} ({fi / FPS:.1f}s)", flush=True)
+
+    def _drain_in_flight():
+        while in_flight and not stop_event.is_set():
+            _pop_and_enqueue_one()
+
+    try:
+        active_cid = None
+        for next_fi in frame_iter:
+            if stop_event.is_set():
+                break
+            if lazy_manager is not None:
+                needed_cid = get_frame_clip_id(next_fi, wipes)
+                if needed_cid != active_cid:
+                    _drain_in_flight()
+                    if stop_event.is_set():
+                        break
+                    if active_cid is not None:
+                        lazy_manager.release_active()
+                        active_cid = None
+                    if needed_cid is not None:
+                        lazy_manager.get(needed_cid)
+                        active_cid = needed_cid
+            while len(in_flight) >= max_in_flight and not stop_event.is_set():
+                _pop_and_enqueue_one()
+            if stop_event.is_set():
+                break
+            in_flight.append((next_fi, executor.submit(render_frame_bytes, next_fi, clips, wipes)))
+
+        _drain_in_flight()
+        if lazy_manager is not None and active_cid is not None:
+            lazy_manager.release_active()
+            active_cid = None
+    except BaseException as exc:
+        render_error = exc
+        stop_event.set()
+    finally:
+        if stop_event.is_set():
+            for _, pending_fut in in_flight:
+                pending_fut.cancel()
+            in_flight.clear()
+        else:
+            while writer_thread.is_alive() and not stop_event.is_set():
+                try:
+                    frame_queue.put(None, timeout=0.05)
+                    break
+                except queue.Full:
+                    continue
+        executor.shutdown(wait=True, cancel_futures=stop_event.is_set())
+        if lazy_manager is not None and stop_event.is_set():
+            lazy_manager.close()
+        writer_thread.join()
+        stderr_thread.join()
+        rc = proc.wait()
+
+    err = b"".join(stderr_chunks).decode("utf-8", errors="ignore")
+    if render_error is not None:
+        raise render_error
+    if rc != 0:
+        raise RuntimeError(f"FFmpeg failed ({rc}): {err}")
+    if writer_error[0] is not None:
+        raise RuntimeError(f"FFmpeg pipe write failed ({writer_error[0]}): {err}") from writer_error[0]
+
 def main():
-    print("[V12] Loading live Windows 11 clips...", flush=True)
-    clips = {
-        "s1": load_clip_frames(CAP_V7 / "s1_agent.mp4"),
-        "s2": load_clip_frames(CAP_V8 / "s2_diffs_v8.mp4"),
-        "s3": load_clip_frames(CAP_V7 / "s3_parallel.mp4"),
-        "s4_tog": load_clip_frames(CAP_V10 / "s4_sched_toggle.mp4"),
-        "s4_trig": load_clip_frames(CAP_V10 / "s4_sched_trigger.mp4", max_fps=15),
-        "s5_build": load_clip_frames(CAP_V10 / "s5_site_full_build.mp4", max_fps=12),
-        "s5_prev": load_clip_frames(CAP_V10 / "s5_site_preview_live.mp4"),
-    }
-    keystrokes, enter_thocks, ui_clicks, toggle_snaps = detect_visual_foley(clips)
+    print("[V12] Scanning visual foley (lazy per-clip decode)...", flush=True)
+    clip_specs = get_clip_specs()
+    keystrokes, enter_thocks, ui_clicks, toggle_snaps = detect_visual_foley(clip_specs)
     build_audio(keystrokes, enter_thocks, ui_clicks, toggle_snaps)
 
     cmd = [
@@ -596,8 +1243,6 @@ def main():
         "-movflags", "+faststart", "-shortest",
         str(OUT_MP4),
     ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-
     wipes = [
         (6.50, 6.75, "LIVE DIFFS."),
         (12.50, 12.75, "PARALLEL TASKS."),
@@ -609,143 +1254,16 @@ def main():
     stamp_frame_slots = map_stamps_to_frames(stamps, fps=FPS, total_frames=TOTAL_FRAMES)
     thumbs: list[Image.Image | None] = [None] * len(stamps)
 
-    for fi in range(TOTAL_FRAMES):
-        t = fi / FPS
-
-        wipe_hit = None
-        for wa, wb, wtxt in wipes:
-            if wa <= t < wb:
-                wipe_hit = (wtxt, t - wa)
-                break
-
-        if wipe_hit is not None:
-            canvas = render_opaque_title_wipe(wipe_hit[0], wipe_hit[1])
-
-        elif t < 31.75:
-            if t >= 31.25:
-                base_bg = render_porcelain_base(t)
-                canvas = _bg_array_to_image(base_bg)
-            else:
-                canvas = render_porcelain_bg(t, sweep_boost=0.0, border_only=True)
-            cid, frac = get_clip_frac(min(t, 31.249))
-            src = sample_clip(clips[cid], frac)
-
-            # Mathematically exact zero-clipping camera choreography!
-            # Macro typing: zoom=1.245, fx=0.598 -> x0=252px (EXACT sidebar divider!) to x1=1280px (right edge!)
-            if t < 6.50:
-                lt = t
-                if lt < 1.10:
-                    p = ease_out_cubic(lt / 1.10)
-                    zoom = 1.245 + 0.015 * p
-                    fx, fy = 0.598, 0.50
-                else:
-                    p = ease_out_expo((lt - 1.10) / 1.90)
-                    drift = (lt - 1.10) / 5.40
-                    zoom = 1.260 - 0.240 * p - 0.020 * drift
-                    fx = 0.598 - 0.098 * p
-                    fy = 0.50
-            elif t < 12.50:
-                lt = max(0.0, t - 6.75)
-                # Full-frame 1.00x -> 1.025x continuous subtle push-in: ZERO sidebar crop, ZERO static tail!
-                p = lt / 5.75
-                zoom = 1.00 + 0.025 * p
-                fx, fy = 0.50, 0.50
-            elif t < 18.50:
-                lt = max(0.0, t - 12.75)
-                if lt < 0.85:
-                    # Exact sidebar-divider lock (x0=252px) + fy=0.43 cleanly excludes bottom-right Windows toast!
-                    zoom, fx, fy = 1.245, 0.598, 0.43
-                else:
-                    p = ease_out_expo((lt - 0.85) / 1.85)
-                    drift = (lt - 0.85) / 4.90
-                    zoom = 1.245 - 0.225 * p - 0.020 * drift
-                    fx = 0.598 - 0.098 * p
-                    fy = 0.43 + 0.07 * p
-            elif t < 24.00:
-                lt = max(0.0, t - 18.75)
-                # Full-frame 1.00x -> 1.02x: hover tooltip 'Enable or pause "GitHub PR Summary"' 100% unclipped!
-                p = lt / 5.25
-                zoom = 1.00 + 0.020 * math.sin(p * math.pi)
-                fx, fy = 0.50, 0.50
-            else:
-                lt = max(0.0, t - 24.25)
-                if lt < 1.35:
-                    # Exact sidebar-divider lock (x0=252px) + fy=0.59 cleanly frames gallery + Site composer (zero sliced top headline!)
-                    p = ease_out_cubic(lt / 1.35)
-                    zoom = 1.245 + 0.015 * p
-                    fx, fy = 0.598, 0.59
-                elif lt < 3.25:
-                    p = ease_out_expo((lt - 1.35) / 1.90)
-                    zoom = 1.260 - 0.260 * p
-                    fx = 0.598 - 0.098 * p
-                    fy = 0.59 - 0.09 * p
-                else:
-                    # Full-frame 1.00x -> 1.025x on live published site preview: zero sidebar or button clipping!
-                    p = min(1.0, (lt - 3.25) / 3.75)
-                    zoom = 1.00 + 0.025 * p
-                    fx, fy = 0.50, 0.50
-
-            win_img = render_macro_window(src, zoom, fx, fy)
-            if t >= 31.25:
-                # Tighter opacity curve so live UI stays visible until 31.70s (protects G03 <= 15%!)
-                p_sil = ease_in_out_cubic((t - 31.25) / 0.50)
-                _add_porcelain_sweep(base_bg, t, sweep_boost=1.0)
-                fade_bg = _bg_array_to_image(base_bg)
-                canvas.paste(SHADOW_IMG, (WIN_X - SHADOW_PAD, WIN_Y - SHADOW_PAD), SHADOW_IMG)
-                canvas.paste(win_img, (WIN_X, WIN_Y), WIN_MASK)
-                canvas = Image.blend(canvas, fade_bg, p_sil ** 1.45)
-                d = ImageDraw.Draw(canvas)
-                rad = int(120 + p_sil * 420)
-                d.ellipse([W // 2 - rad, H // 2 - rad, W // 2 + rad, H // 2 + rad], outline=(0, 102, 255), width=max(1, int(4 * (1.0 - p_sil))))
-            else:
-                canvas.paste(SHADOW_IMG, (WIN_X - SHADOW_PAD, WIN_Y - SHADOW_PAD), SHADOW_IMG)
-                canvas.paste(win_img, (WIN_X, WIN_Y), WIN_MASK)
-                d = ImageDraw.Draw(canvas)
-                d.rounded_rectangle([WIN_X, WIN_Y, WIN_X + WIN_W - 1, WIN_Y + WIN_H - 1], radius=WIN_RADIUS, outline=(218, 224, 236), width=2)
-
-        elif t < 33.875:
-            lt = t - 31.75
-            canvas = render_porcelain_bg(t, sweep_boost=1.0)
-            ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            od = ImageDraw.Draw(ov)
-            od.ellipse([W // 2 - 330, H // 2 - 330, W // 2 + 330, H // 2 + 330], fill=(0, 102, 255, 16), outline=(0, 102, 255, 58), width=3)
-            canvas.paste(ov, (0, 0), ov)
-            d = ImageDraw.Draw(canvas)
-            draw_centered(d, 355, "STEP CODE DESKTOP", F_OFFER_KICK, (0, 102, 255))
-            val = min(99, int(100 * ease_out_cubic(lt / 1.000))) if lt < 1.000 else 100
-            draw_centered(d, 415, f"{val}M FREE TOKENS", F_OFFER_BIG, (15, 23, 42))
-            bar_w = int(280 * ease_out_cubic(min(1.0, lt / 0.50)))
-            d.rounded_rectangle([W // 2 - bar_w // 2, 578, W // 2 + bar_w // 2, 586], radius=4, fill=(0, 102, 255))
-            draw_centered(d, 954, "Desktop only · Claim & use by Dec 31, 2026 (23:59 UTC+8) · While supplies last", F_DISC, (15, 23, 42))
-
-        else:
-            lt = t - 33.875
-            canvas = render_porcelain_bg(t, sweep_boost=0.8)
-            ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            od = ImageDraw.Draw(ov)
-            od.ellipse([W // 2 - 220, 320 - 220, W // 2 + 220, 320 + 220], fill=(0, 102, 255, 14))
-            canvas.paste(ov, (0, 0), ov)
-            d = ImageDraw.Draw(canvas)
-            draw_step_emblem(d, W // 2, 340, 1.35, lt * 3.0)
-            draw_centered(d, 468, "Step Code Desktop", F_OUTRO_TITLE, (15, 23, 42))
-            draw_centered(d, 574, "platform.stepfun.ai/step-code", F_OUTRO_URL, (0, 102, 255))
-            draw_centered(d, 954, "Unofficial Community Showcase · Not affiliated with StepFun", F_DISC, (15, 23, 42))
-
-        slots = stamp_frame_slots.get(fi)
-        if slots is not None:
-            thumb = capture_contact_thumbnail(canvas)
-            for slot_idx in slots:
-                thumbs[slot_idx] = thumb
-
-        proc.stdin.write(canvas.tobytes())
-        if fi % 360 == 0:
-            print(f"[RENDER v12] {fi}/{TOTAL_FRAMES} ({t:.1f}s)", flush=True)
-
-    proc.stdin.close()
-    err = proc.stderr.read().decode("utf-8", errors="ignore")
-    rc = proc.wait()
-    if rc != 0:
-        raise RuntimeError(f"FFmpeg failed ({rc}): {err}")
+    with LazyClipManager(clip_specs, prefetch=get_clip_prefetch()) as clips:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        render_frames_to_process(
+            proc,
+            clips,
+            wipes,
+            workers=get_render_workers(),
+            stamp_frame_slots=stamp_frame_slots,
+            thumbs=thumbs,
+        )
     print(f"[DONE] Master v12: {OUT_MP4} ({OUT_MP4.stat().st_size / (1024*1024):.2f} MB)")
 
     subprocess.run([
